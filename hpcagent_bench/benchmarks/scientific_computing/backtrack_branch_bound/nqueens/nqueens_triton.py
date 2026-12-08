@@ -8,9 +8,14 @@ import triton.language as tl
 
 @triton.autotune(
     configs=[
-        triton.Config({"BLOCK": 32}, num_warps=1),
-        triton.Config({"BLOCK": 64}, num_warps=2),
+        triton.Config({"BLOCK": 1024}, num_warps=8),
+        triton.Config({"BLOCK": 1024}, num_warps=4),
+        triton.Config({"BLOCK": 512}, num_warps=4),
+        triton.Config({"BLOCK": 256}, num_warps=4),
         triton.Config({"BLOCK": 128}, num_warps=4),
+        triton.Config({"BLOCK": 128}, num_warps=2),
+        triton.Config({"BLOCK": 64}, num_warps=2),
+        triton.Config({"BLOCK": 32}, num_warps=1),
     ],
     key=["N"],
     restore_value=["part_ptr"],
