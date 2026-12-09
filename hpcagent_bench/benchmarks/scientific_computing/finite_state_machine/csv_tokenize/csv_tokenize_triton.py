@@ -1,19 +1,7 @@
-import triton
-import triton.language as tl
-
-
-@triton.jit
-def _scan(classes, trans, data, counts, N, WIDTH: tl.constexpr):
-    state = tl.full((), 1, tl.int64)
-    for i in range(N):
-        byte = tl.load(data + i)
-        category = tl.load(classes + byte)
-        state = tl.load(trans + state * WIDTH + category)
-        if state <= 1:
-            count = tl.load(counts + state)
-            tl.store(counts + state, count + 1)
+from hpcagent_bench.support.helpers.triton_utilities import FSM_EMIT_STATE, fsm_run, fsm_table
 
 
 def csv_tokenize(char_class, trans, text, counts, N):
-    """Preserve stream order and add completed-event counts in place."""
-    _scan[(1,)](char_class, trans, text, counts, int(N), trans.shape[1], num_warps=1)
+    """Chunked parallel scan over bytes; adds field (state 0) and record (state 1) ends to counts in place."""
+    table = fsm_table(trans[:, char_class])  # fold the character classes into a (states, 256) byte table
+    fsm_run(table, text, int(N), 1, counts, FSM_EMIT_STATE, nvalid=2)

@@ -1,22 +1,12 @@
-import triton
-import triton.language as tl
+import torch
 
-
-@triton.jit
-def _decode(child, bits, counts, N, NI):
-    node = tl.full((), 0, tl.int64)
-    for i in range(N):
-        bit = tl.load(bits + i)
-        nxt = tl.load(child + node * 2 + bit)
-        if nxt >= NI:
-            symbol = nxt - NI
-            count = tl.load(counts + symbol)
-            tl.store(counts + symbol, count + 1)
-            node = tl.full((), 0, tl.int64)
-        else:
-            node = nxt
+from hpcagent_bench.support.helpers.triton_utilities import FSM_EMIT_TABLE, fsm_run, fsm_table
 
 
 def huffman_decode(child, bits, counts, N, NI):
-    """Walk the code tree, counting leaves and restarting from the root."""
-    _decode[(1,)](child, bits, counts, int(N), int(NI), num_warps=1)
+    """Chunked parallel scan of the code tree as an automaton; a leaf emits its symbol and returns to the root."""
+    NI = int(NI)
+    leaf = child >= NI
+    table = fsm_table(torch.where(leaf, 0, child))
+    emit = torch.where(leaf, child - NI, -1).to(torch.int32).contiguous()
+    fsm_run(table, bits, int(N), 0, counts, FSM_EMIT_TABLE, emit=emit, nvalid=NI + 1)
