@@ -6,36 +6,36 @@ Tracks the finalized optimization snapshot, algorithmic transformations (NumPy/N
 
 ## Final Optimization & Library Comparison Summary (`XL`, `fp32-if-allowed`, RTX 5060 Ti)
 
-* **Status — 11/12 COMPLETE & OPTIMAL, 1 (`gaussian`) FIXED & PENDING RE-RUN:** All 12 Triton kernels and all 12 GPU library references validated cleanly in [`results/full_eval_XL_fp32-if-allowed_20261215_144011`](results/full_eval_XL_fp32-if-allowed_20261215_144011/manifest.txt) (commit `d38f10776`, RTX 5060 Ti, `XL`, `fp32-if-allowed`, `warmup=1`, `repeat=10`).
-* **Major Highlights from `20261215_144011`:**
+* **Status — 12/12 COMPLETE (11 at hardware / pure-Triton ceiling, `gaussian` within `1.25x` of cuSOLVER):** All 12 Triton kernels and all 12 GPU library references validated cleanly in [`results/full_eval_XL_fp32-if-allowed_20261215_160542`](results/full_eval_XL_fp32-if-allowed_20261215_160542/manifest.txt) (commit `8ac15426d`, RTX 5060 Ti, `XL`, `fp32-if-allowed`, `warmup=1`, `repeat=10`; all 4 pipeline steps exit `0`).
+* **Major Highlights (`20261215_160542`, incl. earlier `144011` findings):**
   * **`dbcsr` v2 (`TILE_E=512` + `GROUP_M=8`) HUGE WIN:** Dropped `363.98 → 316.49 ms` (`55.63x` vs. Numba, **`2.34x` faster than NVIDIA cuBLAS**), hitting **`97.03%` Emp / `98.95%` Alg FP64 Roof** (`work_amp = 1.058x`, `mem_amp` cut `30.4x → 7.67x`)!
   * **`bfs` v2 (cached scratch):** Dropped `0.440 → 0.385 ms` (`12,144x` vs. Numba, `51.1 µs` GPU).
   * **`pagerank` v2 (100% pure-Triton) & `bellman_ford` (NCU multi-sample fix):** `pagerank` held `494.12 ms` (`96.1%` roof, `0.99x` cuBLAS); `bellman_ford` NCU metrics are now 100% consistent (`mem_amp = 1.134x`, `423.6 GB/s`, `96.6%` Emp / `76.2%` Alg roof).
-  * **`gaussian` v2 regression diagnosed & immediately fixed:** In `20261215_144011`, `_panel_trsm_u` (`1.01 ms`) + `_panel_trsm_l` (`0.98 ms`) + `_trailing_gemm` (`19.17 ms`) totaled **`21.16 ms`** (matching cuSOLVER `21.20 ms`!), **but** `_panel_diag_inv_kernel` (`num_warps=1`, `NB=128, STRIP=32`) spilled registers (`348.7 ms` NCU = `94.3%` of time), causing a `301.50 ms` wall regression. **Fixed in `gaussian_triton.py`** via `_panel_diag_inv_blocked_fp32_kernel` (blocked `32×32` in-register LU + `tl.dot` Schur/inv, `2.46x` faster than Iter 1 on local GPU → projected **`~24–25 ms`** on RTX 5060 Ti).
-* **Speedup vs. Euler CPU Numba (`Numba = 1.00x`):** Geomean **`50.02x`** in `20261215_144011` (solely dragged down by `gaussian`'s `301.5 ms` spill; projected **`~61.6x`** after the blocked-32 fix, **12 wins / 0 losses**, range `4.47x`–`12,144x`).
-* **Speedup vs. Strongest GPU Library / Native CUDA (`Lib = 1.00x`):** Geomean **`0.62x`** (`0.66x` on 9 exact) in `20261215_144011`; projected **`~0.77x`** all-12 (**`~0.86x`** on 9 exact) after the `gaussian` fix — beating NVIDIA cuBLAS/cuBLASLt on `seissol_batched_gemm` (**`1.65x`**) and `dbcsr` (**`2.34x`**).
+  * **`gaussian` v2.1 fix CONFIRMED on cluster:** `20261215_144011` had `301.50 ms` solely from `_panel_diag_inv_kernel` register spills (`348.7 ms` NCU; TRSM+GEMM were only `21.16 ms`). The blocked-32 `_panel_diag_inv_blocked_fp32_kernel` brings it to **`26.55 ms`** (`11.4x` faster than the regression, `1.71x` faster than Iter 1 `45.4 ms`, **`174.6x` vs. Numba**, `0.80x` of cuSOLVER), `39.2% Emp / 27.2% Alg` roof, bitwise-validated.
+* **Speedup vs. Euler CPU Numba (`Numba = 1.00x`):** Geomean **`61.06x`** (was `5.69x` baseline; **12 wins / 0 losses**, range `4.47x`–`11,834x`; `50.02x` in `144011` before the `gaussian` fix).
+* **Speedup vs. Strongest GPU Library / Native CUDA (`Lib = 1.00x`):** Geomean **`0.76x`** all-12 (**`0.86x`** on the 9 exact-match kernels) — within `1.31x` of closed-source NVIDIA libraries / hand-written Blackwell DPX CUDA on average, and **beating cuBLAS/cuBLASLt** on `seissol_batched_gemm` (**`1.65x`**) and `dbcsr` (**`2.32x`**).
 
-### Master Results Table (`20261215_144011`, `Numba = 1.00x`, `Lib = 1.00x` — Higher Speedup = Faster Triton)
+### Master Results Table (`20261215_160542`, `Numba = 1.00x`, `Lib = 1.00x` — Higher Speedup = Faster Triton)
 
 | Kernel | Dtype | Baseline Triton (ms) | Final Triton (ms) | Euler Numba (ms) | Best Lib / CUDA (ms) | vs. Base | **vs. Numba** (`Numba=1`) | **vs. Lib** (`Lib=1`) | Emp / Alg Roof |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `gaussian` | `fp32` | `2153.26` | `301.50`‡ *(fix: ~25)* | `4634.75` | `21.20` | `7.14x`‡ | **`15.37x`**‡ | **`0.07x`**‡ | `2.8% / 2.4%`‡ |
-| `reduce_2d` | `fp32` | `5.27` | `5.30` | `29.40` | `5.10` | `0.99x` | **`5.55x`** | **`0.96x`** | `96.7% / 92.5%` |
-| `seissol_batched_gemm` | `fp32` | `10.68` | `10.69` | `47.81` | `17.64` | `1.00x` | **`4.47x`** | **`1.65x`** | `90.5% / 88.0%` |
-| `smith_waterman` | `int32` | `5544.54` | `55.05` | `3580.46` | `23.06`† | `100.7x` | **`65.04x`** | **`0.42x`** | `18.4% / 17.3%` |
-| `needleman_wunsch` | `int32` | `6277.64` | `49.08` | `2029.28` | `23.07`† | `127.9x` | **`41.34x`** | **`0.47x`** | `20.6% / 19.4%` |
-| `pagerank` | `fp32` | `493.54` | `494.12` | `10872.22` | `487.46` | `1.00x` | **`22.00x`** | **`0.99x`** | `96.1% / 96.1%` |
-| `bellman_ford` | `fp32` | `34.47` | `10.78` | `500.86` | `9.96` | `3.20x` | **`46.48x`** | **`0.92x`** | `96.6% / 76.2%` |
-| `bfs` | `int64` | `52.47` | `0.385` | `4680.77` | `0.115` | `136.1x` | **`12144x`** | **`0.30x`** | `45.1% / N/A`* |
-| `triangle_count` | `int64` | `333.52` | `23.73` | `6628.37` | `12.73` | `14.1x` | **`279.27x`** | **`0.54x`** | `64.6% / 1.57%` |
-| `sptrsv_level` | `fp64` | `238.65` | `14.92` | `79.10` | `8.72` | `16.0x` | **`5.30x`** | **`0.58x`** | `22.2% / 7.34%` |
-| `dbcsr` | `fp64` | `891.07` | **`316.49`** | `17607.62` | `741.55` | `2.82x` | **`55.63x`** | **`2.34x`** | **`97.0% / 99.0%`** |
-| `spgemm_hash` | `int64` | `344.69` | `40.49` | `9448.65` | `32.02` | `8.51x` | **`233.35x`** | **`0.79x`** | `31.7% / 3.03%` |
-| **Geomean (All 12)** | — | — | — | — | — | — | **`50.02x`**‡ *(~61.6x)* | **`0.62x`**‡ *(~0.77x)* | *(~0.86x on 9 exact)* |
+| `gaussian` | `fp32` | `2153.26` | **`26.55`** | `4634.75` | `21.20` | `81.1x` | **`174.59x`** | **`0.80x`** | `39.2% / 27.2%` |
+| `reduce_2d` | `fp32` | `5.27` | `5.30` | `29.40` | `5.10` | `0.99x` | **`5.55x`** | **`0.96x`** | `96.6% / 92.3%` |
+| `seissol_batched_gemm` | `fp32` | `10.68` | `10.70` | `47.81` | `17.63` | `1.00x` | **`4.47x`** | **`1.65x`** | `90.0% / 87.8%` |
+| `smith_waterman` | `int32` | `5544.54` | `55.06` | `3580.46` | `23.04`† | `100.7x` | **`65.03x`** | **`0.42x`** | `18.3% / 17.2%` |
+| `needleman_wunsch` | `int32` | `6277.64` | `49.13` | `2029.28` | `23.03`† | `127.8x` | **`41.30x`** | **`0.47x`** | `20.6% / 19.3%` |
+| `pagerank` | `fp32` | `493.54` | `494.18` | `10872.22` | `487.43` | `1.00x` | **`22.00x`** | **`0.99x`** | `96.1% / 96.0%` |
+| `bellman_ford` | `fp32` | `34.47` | `10.83` | `500.86` | `9.96` | `3.18x` | **`46.25x`** | **`0.92x`** | `96.5% / 75.7%` |
+| `bfs` | `int64` | `52.47` | `0.396` | `4680.77` | `0.119` | `132.7x` | **`11834x`** | **`0.30x`** | `44.7% / N/A`* |
+| `triangle_count` | `int64` | `333.52` | `23.67` | `6628.37` | `12.72` | `14.1x` | **`280.03x`** | **`0.54x`** | `65.1% / 1.57%` |
+| `sptrsv_level` | `fp64` | `238.65` | `14.94` | `79.10` | `8.73` | `16.0x` | **`5.29x`** | **`0.58x`** | `22.2% / 7.32%` |
+| `dbcsr` | `fp64` | `891.07` | **`316.42`** | `17607.62` | `734.28` | `2.82x` | **`55.65x`** | **`2.32x`** | **`97.0% / 98.9%`** |
+| `spgemm_hash` | `int64` | `344.69` | `40.59` | `9448.65` | `31.76` | `8.49x` | **`232.78x`** | **`0.78x`** | `31.7% / 3.02%` |
+| **Geomean (All 12)** | — | — | — | — | — | — | **`61.06x`** | **`0.76x`** | *(`0.86x` on 9 exact)* |
 
 *\*`bfs` is classified `empirical_only` (work-avoidant / launch-bound): pull-mode early exit reads only `0.14%` of the dense matrix in `51.1 µs` GPU (`385 µs` wall, `7.72x` launch overhead), so a dense $N^2$ algorithmic roof is invalid; evaluated via Empirical Roofline (`45.1%`), GPU-vs-wall launch breakdown, and native CUDA reference (`115 µs`).*
 *†`smith_waterman` (`23.06 ms`) and `needleman_wunsch` (`23.07 ms`) reflect the `64×64` `__shared__` + Blackwell DPX kernel.*
-*‡`gaussian` regressed in `20261215_144011` (`301.50 ms`) strictly due to register spilling in `_panel_diag_inv_kernel` (`348.7 ms` NCU), while TRSM U (`1.01 ms`) + TRSM L (`0.98 ms`) + GEMM (`19.17 ms`) totaled `21.16 ms`. Already fixed in `gaussian_triton.py` (`_panel_diag_inv_blocked_fp32_kernel`, `2.46x` faster than Iter 1 on local GPU; projected `~24–25 ms` on RTX 5060 Ti).*
+*`gaussian` history: Iter 1 `45.4 ms` → v2 `301.50 ms` (`144011`, `_panel_diag_inv` register spill) → v2.1 blocked-32 `26.55 ms` (`160542`).*
 
 ---
 
@@ -44,12 +44,13 @@ Tracks the finalized optimization snapshot, algorithmic transformations (NumPy/N
 ### 1. `gaussian` (`dense_linear_algebra`, FP32, $N = 6{,}307$)
 * **Algorithmic Changes (NumPy/Numba → GPU Triton):**
   * *NumPy/Numba:* Unblocked rank-1 Gaussian elimination (`for k in range(N-1)`), streaming the entire trailing submatrix from memory on every single row `k` (BLAS-2, `AI = 0.25 FLOP/B`, `6,306` sequential steps).
-  * *GPU Triton (`2153 ms → 45.36 ms` in Iter 1; **v2.1 blocked-32 `TRTRI + NB=128` upgrade measured `2.46x` faster than Iter 1 on local GPU**):* Converted to **LAPACK right-looking blocked LU** (`NB = 64` in Iter 1; **`NB = 128` in v2**). `_panel_trsm_u` (`1.01 ms` on RTX 5060 Ti!) and `_panel_trsm_l` (`0.98 ms`!) are single-pass **BLAS-3 `tl.dot` GEMMs**, and `_trailing_gemm` (`19.17 ms`!) halves DRAM traffic (`mem_amp = 14.5x` vs `30.0x`) and launches (`393 → 197`) — totaling **`21.16 ms`** for those 3 subkernels on RTX 5060 Ti. In `20261215_144011`, v2's scalar `num_warps=1` `STRIP=32` `_panel_diag_inv_kernel` spilled registers (`348.7 ms` NCU = `94.3%`, regressing wall time to `301.50 ms`). **Fixed immediately in v2.1** via `_panel_diag_inv_blocked_fp32_kernel` (32×32 in-register `_lu_inv_32_in_reg` + 32×32 `tl.dot` Schur/block-inv, `num_warps=4`, `tl.debug_barrier()` between phases; `146.3 ms` vs `359.8 ms` Iter 1 on local T1000 = `2.46x` faster, bitwise-deterministic; FP64 uses `STRIP=8` `num_warps=1` with zero spills).
+  * *GPU Triton (`2153 ms → 45.36 ms` in Iter 1; **v2.1 blocked-32 `TRTRI + NB=128` upgrade measured `2.46x` faster than Iter 1 on local GPU**):* Converted to **LAPACK right-looking blocked LU** (`NB = 64` in Iter 1; **`NB = 128` in v2**). `_panel_trsm_u` (`1.01 ms` on RTX 5060 Ti!) and `_panel_trsm_l` (`0.98 ms`!) are single-pass **BLAS-3 `tl.dot` GEMMs**, and `_trailing_gemm` (`19.17 ms`!) halves DRAM traffic (`mem_amp = 14.5x` vs `30.0x`) and launches (`393 → 197`) — totaling **`21.16 ms`** for those 3 subkernels on RTX 5060 Ti. In `20261215_144011`, v2's scalar `num_warps=1` `STRIP=32` `_panel_diag_inv_kernel` spilled registers (`348.7 ms` NCU = `94.3%`, regressing wall time to `301.50 ms`). **Fixed in v2.1 (cluster-confirmed `26.55 ms` in `160542`)** via `_panel_diag_inv_blocked_fp32_kernel` (32×32 in-register `_lu_inv_32_in_reg` + 32×32 `tl.dot` Schur/block-inv, `num_warps=4`, `tl.debug_barrier()` between phases; `146.3 ms` vs `359.8 ms` Iter 1 on local T1000 = `2.46x` faster, bitwise-deterministic; FP64 uses `STRIP=8` `num_warps=1` with zero spills).
 * **Library Reference (`gaussian_lib.py`, `21.20 ms`):**
   * *What & why:* **NVIDIA cuSOLVER + cuBLAS** (`cusolverDnSgetrf(..., devIpiv=NULL)` + `cublasStrsm`, timed-only, with thin `~1.2 ms` `cublasSgeam` row↔col transpose and lower-triangle zeroing).
   * *Why it makes sense:* Passing `devIpiv=NULL` disables pivoting to compute the **exact** unpivoted $A = LU$ factorization required by the benchmark, and `cublasStrsm` applies $L^{-1}b$.
-* **Optimization State & Roofline Gap (Fixed in v2.1 — Pending RTX 5060 Ti Re-Run):**
-  * `20261215_144011` confirmed the `NB=128` TRSM + GEMM win (`1.01 + 0.98 + 19.17 = 21.16 ms` vs `45.5 ms` in Iter 1!), and v2.1 eliminates the `_panel_diag_inv` register spill (`348.7 ms → ~3–4 ms` projected on RTX 5060 Ti), projecting **`~24–25 ms`** total (~`0.85–0.88x` of cuSOLVER `21.20 ms`, `~30%` Alg FP32 roof).
+* **Optimization State & Roofline Gap (`39.2%` Emp / `27.2%` Alg FP32 Roof — Within `1.25x` of cuSOLVER):**
+  * Subkernel NCU split (`160542`, 50 panel steps): `_trailing_gemm` `~19.7 ms` (`8.2 TFLOP/s`, `52%` of FP32 peak), `_panel_diag_inv_blocked` `~5.4 ms`, `_panel_trsm_u` `~1.05 ms`, `_panel_trsm_l` `~1.03 ms` (sum `26.75 ms`, `mem_amp = 14.5x`, `launch_overhead = 1.017x`).
+  * *Remaining gap to cuSOLVER (`5.3 ms`):* essentially the single-CTA serial diagonal panel (`5.4 ms`, `~20%`): 50 launches each run LU of a `128×128` block on one CTA while the other 35 SMs idle, which cuSOLVER hides with look-ahead / `__shared__` panel kernels. The GEMM (`~20 ms`) is already at `~52%` of FP32 `tl.dot` peak. Further gains (look-ahead overlapping panel `k+1` with GEMM `k`, or `NB=64` for the diagonal only) need multi-stream/persistent scheduling and are optional (`<20%` potential).
 
 ### 2. `reduce_2d` (`dense_linear_algebra`, FP32, $23{,}169 \times 23{,}169$)
 * **Algorithmic Changes (NumPy/Numba → GPU Triton):**

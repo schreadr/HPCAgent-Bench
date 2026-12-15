@@ -126,7 +126,7 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
 | **`sptrsv_level`** | `238.65` | **`14.92`** | **`16.0x`** | **`5.30x`** | `22.2% / 7.34%` | **Iter 2 (Pure-Triton ceiling):** Single-launch persistent cooperative solver hits optimal `1.033x` DRAM amp (`496 MB` vs. `480 MB` $B_{\min}$); gap to `1.09 ms` DRAM floor is fundamental to `2,367` sequential `grid_sync` barriers + narrow-level `.cg` gathers. |
 | **`needleman_wunsch`** | `6277.64` | **`49.08`** | **`127.9x`** | **`41.34x`** | `20.6% / 19.4%` | **Iter 3 (Pure-Triton ceiling):** Unified coalesced L1 `ad_buf` persistent wavefront achieves `1.151x` DRAM amp & `12.83` inst/IntOp; gap to `9.5 ms` DRAM floor is Triton's lack of `__shfl_up_sync` / `DPX` / user `__shared__`. |
 | **`smith_waterman`** | `5544.54` | **`55.05`** | **`100.7x`** | **`65.04x`** | `18.4% / 17.3%` | **Iter 3 (Pure-Triton ceiling):** Same unified coalesced L1 `ad_buf` + border-only zeroing (`11.21` inst/IntOp, `1.152x` DRAM amp; v2 register-carried `w`/`nw` tested `-3%`, discarded). |
-| **`gaussian`** | `2153.26` | `301.50` *(v2.1 fix: ~25)* | `7.14x` *(~86x)* | `15.37x` *(~185x)* | `2.8% / 2.4%` *(~30%)* | **Iter 6 (v2.1 Blocked-32 `TRTRI` + `NB=128`, pending re-run):** In `20261215_144011`, TRSM U (`1.01 ms`) + TRSM L (`0.98 ms`) + GEMM (`19.17 ms`) totaled **`21.16 ms`**, but scalar `num_warps=1` `_panel_diag_inv` spilled (`348.7 ms` NCU). Fixed via `_panel_diag_inv_blocked_fp32_kernel` (`2.46x` faster than Iter 1 on local GPU → `~24–25 ms` projected). |
+| **`gaussian`** | `2153.26` | **`26.55`** | **`81.1x`** | **`174.6x`** | `39.2% / 27.2%` | **Iter 6 (v2.1 Blocked-32 `TRTRI` + `NB=128`, cluster-confirmed in `160542`):** `144011` had `301.50 ms` from a `_panel_diag_inv` register spill (`348.7 ms` NCU; TRSM+GEMM only `21.16 ms`). `_panel_diag_inv_blocked_fp32_kernel` fixes it → `26.55 ms` (`0.80x` cuSOLVER); remaining gap = serial single-CTA diagonal panel `~5.4 ms`. |
 | **`spgemm_hash`** | `344.69` | **`40.49`** | **`8.51x`** | **`233.4x`** | `31.7% / 3.03%` | **Iter 3 restored (Pure-Triton ceiling):** `BLOCK_R=32` vectorized hashing (`NUM_CTAS=256`) + decoupled binned `int32` `tl.sort` (`4.9 ms`, `80%` DRAM roof; all 6 sort bins profiled accurately: `121.4` inst/IntOp). |
 
 ---
@@ -185,7 +185,7 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
   | Iter 3 | 1-level `NB=128` (`197` launches -> *discarded: `O(N^2*NB)` panel doubled to `38.2 ms`*) | `55.06` | `84.17x` | `19.33%` | `13.04%` | `15.62x` | `0.94x` |
   | Iter 4 | `NB=64` + `32`-wide strips + swizzled `128x128` GEMM (*discarded: tail waste vs. Iter 1*) | `51.41` | `90.16x` | `40.42%` | `13.92%` | `28.95x` | `0.99x` |
   | Iter 5 (v2) | Fused `num_warps=1` `STRIP=32` `TRTRI` + `tl.dot` TRSM + `NB=128` (*regressed: `_panel_diag_inv` spilled `348.7 ms`; TRSM+GEMM = **`21.16 ms`**!*) | `301.50` | `15.37x` | `2.84%` | `2.39%` | `14.46x` | `1.004x` |
-  | **Iter 6 (v2.1 Kept)** | **Blocked `32×32` in-register `_panel_diag_inv_blocked_fp32_kernel` + `tl.dot` TRSM + `NB=128` (`197` launches)** | *pending 5060 Ti (`2.46x` vs. Iter 1 local; ~24–25 ms est.)* | — | — | — | `~14.5x` | — |
+  | **Iter 6 (v2.1 Kept)** | **Blocked `32×32` in-register `_panel_diag_inv_blocked_fp32_kernel` + `tl.dot` TRSM + `NB=128` (`197` launches)** | **`26.55`** | **`174.6x`** | `39.23%` | `27.16%` | `14.48x` | `1.017x` |
 
 ---
 
