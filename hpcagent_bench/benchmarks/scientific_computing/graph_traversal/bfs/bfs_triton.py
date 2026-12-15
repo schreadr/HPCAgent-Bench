@@ -144,6 +144,9 @@ def _bfs_persistent_kernel(
         total_vis = tl.load(state_ptr + 2, cache_modifier=".cg")
 
 
+_NUM_SMS_CACHE: dict[torch.device, int] = {}
+
+
 def bfs(graph: torch.Tensor, level: torch.Tensor, N: int | None = None):
     if N is None:
         N = graph.shape[0]
@@ -151,11 +154,15 @@ def bfs(graph: torch.Tensor, level: torch.Tensor, N: int | None = None):
     if N <= 0:
         return level
 
-    num_sms = torch.cuda.get_device_properties(level.device).multi_processor_count
+    dev = level.device
+    num_sms = _NUM_SMS_CACHE.get(dev)
+    if num_sms is None:
+        num_sms = torch.cuda.get_device_properties(dev).multi_processor_count
+        _NUM_SMS_CACHE[dev] = num_sms
     grid_size = min(num_sms * 2, max(1, triton.cdiv(N, 64)))
-    frontier_buf = torch.empty(2 * N, dtype=torch.int32, device=level.device)
-    state_buf = torch.empty(4, dtype=torch.int32, device=level.device)
-    barrier = persistent_zeros("bfs.barrier", 1, torch.int32, level.device)
+    frontier_buf = persistent_zeros("bfs.frontier", 2 * N, torch.int32, dev)
+    state_buf = persistent_zeros("bfs.state", 4, torch.int32, dev)
+    barrier = persistent_zeros("bfs.barrier", 1, torch.int32, dev)
 
     _bfs_persistent_kernel[(grid_size,)](
         graph,

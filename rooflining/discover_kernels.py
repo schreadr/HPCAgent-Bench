@@ -92,6 +92,11 @@ def select_representative_invocations(durations_us: List[float], samples_per_ker
 
     if samples_per_kernel == 1:
         mean_dur = sum(durations_us) / n
+        # For small launch counts (<= 8) with strong multi-modal skew (e.g. bellman_ford's
+        # 4 frontier sweeps or spgemm_hash's 6 sort bins), extrapolating 1 sample can miss
+        # the dominant sweep and yield mem_traffic_amp < 1.0; profile all n calls instead.
+        if n <= 8 and mean_dur > 0 and max(durations_us) > 1.8 * mean_dur and min(durations_us) < 0.5 * mean_dur:
+            return list(range(1, n + 1))
         best_idx = min(range(n), key=lambda i: (abs(durations_us[i] - mean_dur), i))
         return [best_idx + 1]
 
@@ -213,6 +218,22 @@ def _collect_data_stats(bench: Any, bdata: Dict[str, Any], preset_str: str) -> t
             pass
     if "I" in bdata and isinstance(bdata["I"], np.ndarray) and bdata["I"].ndim == 3:
         extra["seissol_nb"] = int(bdata["I"].shape[1])
+    if (
+        "rowptr" in bdata
+        and "esrc" in bdata
+        and "colidx" in bdata
+        and isinstance(bdata["rowptr"], np.ndarray)
+        and isinstance(bdata["esrc"], np.ndarray)
+        and isinstance(bdata["colidx"], np.ndarray)
+    ):
+        try:
+            deg = np.diff(bdata["rowptr"].astype(np.int64))
+            es = bdata["esrc"].astype(np.int64)
+            ci = bdata["colidx"].astype(np.int64)
+            if es.size > 0 and ci.size == es.size and deg.size > max(int(es.max()), int(ci.max())):
+                extra["tc_merge_ops"] = int((deg[es] + deg[ci]).sum())
+        except Exception:
+            pass
 
     data_stats: Dict[str, Any] = {
         "array_bytes": array_bytes,

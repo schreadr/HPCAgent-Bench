@@ -393,8 +393,8 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
         category="dynamic_programming",
         op_kind="INT_OP",
         scope="non_uniform_loop",
-        w_alg=lambda p, e: float(6 * (p["N"] ** 2)),
-        rationale="N^2 global-alignment DP cells, each doing 1 equality compare + 3 adds + 2 maxes (6 int ops/cell).",
+        w_alg=lambda p, e: float(6 * (p["N"] ** 2) + 2 * (p["N"] + 1)),
+        rationale="N^2 global-alignment DP cells (1 equality compare + 3 adds + 2 maxes = 6 int ops/cell) plus 2*(N+1) border init ops.",
     ),
     # --------------------------------------------------------------------------
     # finite_state_machine
@@ -471,6 +471,7 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
         scope="full",
         w_alg=lambda p, e: float(2 * (p["N"] ** 2)),
         inout_args=("dist",),
+        uses_vendor_or_torch=True,
         rationale="Compulsory-IO problem lower bound for connected dense SSSP: every reachable vertex row must be inspected at least once (1 x N^2 matrix read = 3.6 GB at XL; 2N^2 add/min ops), independent of frontier-relaxation sweep count.",
     ),
     "bfs": ModelSpec(
@@ -485,8 +486,12 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
         category="graph_traversal",
         op_kind="INT_OP",
         scope="full",
-        w_alg=lambda p, e: float(2.0 * p["NE"] * (p["NE"] / max(1, p["NV"]))),
-        rationale="CSR edge-based triangle counting intersects 2 neighbor lists of average degree NE/NV per edge (~2*NE^2/NV comparisons).",
+        w_alg=lambda p, e: (
+            float(e["tc_merge_ops"])
+            if "tc_merge_ops" in e
+            else float(2.0 * p["NE"] * (p["NE"] / max(1, p["NV"])))
+        ),
+        rationale="CSR edge-based triangle counting intersects 2 sorted neighbor lists per edge: exact sum_{e=(v,u)} (deg(v) + deg(u)) linear-merge comparisons (fallback: uniform-degree 2*NE^2/NV).",
     ),
     # --------------------------------------------------------------------------
     # graphical_models
@@ -686,7 +691,7 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
             )
         ),
         uses_vendor_or_torch=True,
-        rationale="Two-pass hash symbolic SpGEMM (count + fill): exact sum_i sum_{k in A[i]} nnz(B[k]) products x ~4 hash/insert int ops x 2 passes; B_min counts CSR pattern indices of A, B and live written C_indptr + C_indices[:nnz_C].",
+        rationale="Two-pass hash symbolic SpGEMM (count + fill): exact sum_i sum_{k in A[i]} nnz(B[k]) products x ~4 hash/insert int ops x 2 passes (plus O(nnz_C log row_nnz_C) CSR column sorting reflected in SASS inst/op); B_min counts CSR pattern indices of A, B and live written C_indptr + C_indices[:nnz_C].",
     ),
     # --------------------------------------------------------------------------
     # spectral_methods

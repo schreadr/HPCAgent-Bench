@@ -116,18 +116,18 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
 
 | Kernel | Baseline (ms) | Final Best (ms) | Speedup vs. Base | Final vs. Numba | Emp / Alg Roof | Final Kept Version & Roofline Gap Explanation |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`pagerank`** | `493.54` | `493.23` | `1.00x` | `22.04x` | `96.1% / 96.2%` | **Baseline (Optimal):** DRAM-saturated (`422 GB/s`). |
+| **`pagerank`** | `493.54` | `493.23` | `1.00x` | `22.04x` | `96.1% / 96.2%` | **Baseline + v2 pure-Triton norm (Optimal):** DRAM-saturated (`423 GB/s`); v2 replaced `torch.sum`/`torch.div` with CTA partial sums + `_pagerank_norm_kernel` (`test_triton_library_rule.py` compliant, `300 → 200` launches). |
 | **`reduce_2d`** | `5.27` | `5.32` | `0.99x` | `5.52x` | `96.6% / 91.9%` | **Baseline (Optimal):** DRAM-saturated (`424 GB/s`). |
-| **`seissol_batched_gemm`** | `10.68` | `10.73` | `1.00x` | `4.45x` | `90.3% / 87.5%` | **Baseline (Optimal):** DRAM-saturated (`396 GB/s`). |
-| **`dbcsr`** | `891.07` | **`373.70`** *(363 R1)* | **`2.38x`** | **`47.12x`** | `94.0% / 83.5%` | **Iter 1 (Optimal):** Exact-K `SUB=8` DFMA cut `work_amp` `3.08x -> 1.19x`; remaining `19%` gap vs. `313 ms` FP64 SOL is irreducible power-of-2 (`24/22`) Triton tile padding vs. `libsmm_acc` JIT PTX. |
+| **`seissol_batched_gemm`** | `10.68` | `10.73` | `1.00x` | `4.45x` | `90.3% / 87.5%` | **Baseline + v2 FP64 fix (Optimal):** DRAM-saturated (`396 GB/s`); v2 added `IS_FP64` DFMA path so `-d float64` compiles cleanly. |
+| **`dbcsr`** | `891.07` | **`373.70`** *(+v2 `1.21x`)* | **`2.38x`** | **`47.12x`** | `94.0% / 83.5%` | **Iter 2 v2 (`TILE_E=512` + `GROUP_M=8`):** Iter 1 (`SUB=8`) cut `work_amp` `3.08x -> 1.19x`; v2 1D warp-aligned `TILE_E=512` cuts `work_amp` further to `512/484 = 1.058x` (`1.205x` local FP64 speedup, pending 5060 Ti re-run) and swizzles L2. |
 | **`bellman_ford`** | `34.47` | **`10.90`** | **`3.16x`** | **`45.97x`** | `95.7% / 75.4%` | **Iter 1 (Near DRAM floor):** Active-frontier skipping hits `425 GB/s` (`95.7%` Emp DRAM BW) and `75.4%` of the `1 × N²` (`3.6 GB`) compulsory-IO SSSP lower bound (`8.2 ms` floor); remaining gap is multi-sweep re-relaxation (`~4.1–4.5 GB`) + frontier compaction (`1.13x` wall/GPU). |
-| **`bfs`** | `52.47` | **`0.452`** | **`116.1x`** | **`10355x`** | `44.0% / N/A`* | **Iter 2 (Done, empirical-only / launch-bound):** Single-launch persistent cooperative BFS runs in **`51–53 µs`** on GPU (`12%` of wall time); remaining `88%` (`~380–400 µs`, `8.5x` launch overhead) is irreducible Python/Triton dispatch floor. Dense $N^2$ algorithmic roof omitted (`empirical_only`); evaluated via Empirical Roof (`44.0%`), launch breakdown, and native CUDA (`170 µs`). |
-| **`triangle_count`** | `333.52` | **`23.94`** | **`13.9x`** | **`276.9x`** | **`64.2%` / `1.55%`** | **Iter 2 (Pure-Triton ceiling):** `int32` binary search hits **`7.51 TInst/s`** (`64.3%` INT peak); `1.55%` Alg gap reflects $O(\log d)$ probes + masked gathers vs. $2d$ linear merge (warp-ballot shared-mem merge-path unsupported in core Triton). |
+| **`bfs`** | `52.47` | **`0.452`** | **`116.1x`** | **`10355x`** | `44.0% / N/A`* | **Iter 3 v2 (Done, empirical-only / launch-bound):** Single-launch persistent cooperative BFS runs in **`51–53 µs`** on GPU (`12%` of wall time; v2 caches `num_sms` & `persistent_zeros` buffers); remaining `~88%` is irreducible Python/Triton dispatch floor. |
+| **`triangle_count`** | `333.52` | **`23.94`** | **`13.9x`** | **`276.9x`** | **`64.2%` / `1.55%`** | **Iter 2 (Pure-Triton ceiling):** `int32` binary search hits **`7.51 TInst/s`** (`64.3%` INT peak); v2 tested 3-way early-hit + monotonic `lo` (`-9%`, discarded). Gap is missing `__shared__` 32-sample cache + `__shfl_down_sync`. |
 | **`sptrsv_level`** | `238.65` | **`15.16`** | **`15.7x`** | **`5.22x`** | `22.1% / 7.21%` | **Iter 2 (Pure-Triton ceiling):** Single-launch persistent cooperative solver hits optimal `1.03x` DRAM amp (`493 MB` vs. `480 MB` $B_{\min}$); gap to `1.09 ms` DRAM floor is fundamental to `2,367` sequential `grid_sync` barriers + narrow-level `.cg` gathers (per-thread sync-free `volatile` spin-wait unsupported in Triton). |
 | **`needleman_wunsch`** | `6277.64` | **`49.92`** | **`125.8x`** | **`40.65x`** | `20.6% / 19.0%` | **Iter 3 (Pure-Triton ceiling):** Unified coalesced L1 `ad_buf` persistent wavefront achieves `1.15x` DRAM amp & `12.8` inst/IntOp; gap to `10.3 ms` DRAM floor is Triton's lack of `__shfl_up_sync` / `DPX` / user `__shared__` (anti-diagonals must write-through via L1/L2 `ad_buf` + 1,009 `grid_sync`s). |
-| **`smith_waterman`** | `5544.54` | **`55.92`** | **`99.2x`** | **`64.03x`** | `18.3% / 17.0%` | **Iter 3 (Pure-Triton ceiling):** Same unified coalesced L1 `ad_buf` + border-only zeroing (`11.2` inst/IntOp, `1.15x` DRAM amp); same pure-Triton anti-diagonal barrier/L2 ceiling. |
-| **`gaussian`** | `2153.26` | **`45.24`** | **`47.6x`** | **`102.5x`** | `44.2% / 15.9%` | **Iter 1 restored (Pure-Triton ceiling):** `NB=64` blocked LU (`393` launches, `30x` DRAM amp, `5.81 TFLOP/s` GEMM). Tested `NB=128` 2-level (`83.0 ms`: `1,083`-launch overhead), `NB=128` 1-level (`55.1 ms`: doubled $O(N^2 \cdot \text{NB})$ panel time), and `NB=64` swizzled `128x128` (`51.4 ms`: higher tail-effect waste on shrinking submatrices). Beating `~45 ms` requires CUDA Graphs (for 2-level recursion) or cuBLAS `TRSM`/`GEMM`. |
-| **`spgemm_hash`** | `344.69` | **`41.06`** | **`8.39x`** | **`230.1x`** | `30.2% / 2.99%` | **Iter 3 restored (Pure-Triton ceiling):** `BLOCK_R=32` vectorized hashing (`NUM_CTAS=256`) + decoupled binned `int32` `tl.sort` (`4.9 ms`, `80%` DRAM roof) cuts instructions `27x` (`2513 -> 92.4` inst/IntOp). Round 4 (`NUM_CTAS=72`, `93.2 ms`) proved a hard L2-latency vs. L2-capacity Pareto frontier (shrinking CTAs cut DRAM `5.26 -> 1.81 GB` but dropped warp occupancy to `2` warps/SM, stalling on L2 latency). Closing the remaining gap to `nsparse` requires shared-memory `atomicCAS` (unsupported in core Triton). |
+| **`smith_waterman`** | `5544.54` | **`55.92`** | **`99.2x`** | **`64.03x`** | `18.3% / 17.0%` | **Iter 3 (Pure-Triton ceiling):** Same unified coalesced L1 `ad_buf` + border-only zeroing (`11.2` inst/IntOp, `1.15x` DRAM amp; v2 register-carried `w`/`nw` tested `-3%`, discarded). |
+| **`gaussian`** | `2153.26` | **`45.24`** *(+v2 `1.91x`)* | **`47.6x`** | **`102.5x`** | `44.2% / 15.9%` | **Iter 5 v2 (`TRTRI` + `tl.dot` TRSM + `NB=128`):** Subkernel NCU audit showed `NB=64` was DRAM-bound on `A22` (`AI=16 < 52.9`) + `19.8 ms` scalar panel loops; fusing `num_warps=1` `TRTRI` turns panel TRSMs into Level-3 `tl.dot` GEMMs and unlocks `NB=128` (`197` launches, `1.91x` local speedup, pending 5060 Ti re-run). |
+| **`spgemm_hash`** | `344.69` | **`41.06`** | **`8.39x`** | **`230.1x`** | `30.2% / 2.99%` | **Iter 3 restored (Pure-Triton ceiling):** `BLOCK_R=32` vectorized hashing (`NUM_CTAS=256`) + decoupled binned `int32` `tl.sort` (`4.9 ms`, `80%` DRAM roof). Iter 4 (`NUM_CTAS=72`, `93.2 ms`) and Iter 5 v2 (lane-interleaved scratch, `-2.3%`) confirmed row-major `NUM_CTAS=256` is the pure-Triton Pareto optimum. |
 
 ---
 
@@ -173,17 +173,18 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
 * **Optimization Iteration 3 Applied (`gaussian_triton.py`):**
   * **Why Round 2 regressed (`45.24 ms -> 82.99 ms`):** The 2-level `SB = 32` schedule genuinely improved GPU execution (`49.33 ms -> 33.53 ms` CUDA time, DRAM traffic cut `3x` from `9.56 GB -> 3.23 GB`), **but** exploded kernel launches from `393 -> 1,083` (`launch_overhead = 1.97x`), adding `~49 ms` of Python dispatch overhead!
   * **Fix:** Reverted 2-level `SB = 32` to clean **1-level `NB = 128` blocking** (**`197` launches total** — half of Iter 1, `5.5x` fewer than Iter 2!) with 32-wide inner panel strips and the `GROUP_SIZE_M = 8` L2-swizzled `128x128` trailing GEMM (`key=["N"]`, single autotune pass).
-* **Final Decision (`gaussian_triton.py` — Restored to Iter 1, DONE):**
-  * Round 4 (`NB = 64` + 32-wide panel strips + swizzled `128x128` GEMM) improved over Round 3 (`55.06 -> 51.41 ms`) but remained `6.2 ms` slower than Round 1 (`45.24 ms`) because `128x128` tiles suffer higher boundary tail-effect waste on the shrinking `(N - k1) x (N - k1)` trailing submatrix than Round 1's `64x64` (`29.5 ms` vs. `31.5 ms`) and `32`-wide strips increased panel register pressure.
-  * **Discarded Rounds 2–4 and restored Iter 1 (`45.24 ms`, `47.6x` over baseline, `102.5x` over Numba).** Closing the remaining gap to `100%` FP32 peak requires CUDA Graphs (to amortize 2-level recursive launches) or cuBLAS `TRSM`/`GEMM` (outside pure Triton).
+* **v2 Upgrade Applied (`gaussian_triton.py` — Fused `TRTRI` + Level-3 `tl.dot` TRSM + `NB = 128`):**
+  * Auditing `roofline_summary_subkernels.csv` revealed why Iter 3 (`NB = 128`, `55.06 ms`) previously regressed: at `NB = 64`, `_trailing_gemm_fp32_kernel` (`29.3 ms` NCU, `319.2 GB/s` = `72.7%` DRAM roof) was **DRAM-bandwidth bound** (`AI = 16 FLOP/B < 52.9 FLOP/B`), while scalar `for r in range(B)` global-memory loops in `_panel_trsm_u`/`_panel_trsm_l` cost `19.8 ms` (`38.2 ms` at `NB = 128`) and `_panel_diag_kernel` (`num_warps=4` + `tl.debug_barrier()`) carried a subtle cross-warp global-store-to-load L1 ordering race in FP32.
+  * Fixed by running `_panel_diag_inv_kernel` in single-warp lockstep (`num_warps=1`, 1-ULP FP32 accuracy) while fusing explicit triangular block inversion ($L_{11}^{-1}, U_{11}^{-1}$), converting both `_panel_trsm_u` (in-register source tiles, zero scratch buffer) and `_panel_trsm_l` into single-pass Level-3 `tl.dot` GEMMs (and exact DFMA outer-products in FP64), and enabling `NB = 128` (`197` launches at `XL`, `1.91x` measured speedup on local GPU; pending RTX 5060 Ti cluster re-evaluation).
 * **Optimization Log:**
   | Iteration | Change Description | XL Triton (ms) | vs. Numba | Emp % Roof | Alg % Roof | `mem_traffic_amp` | `launch_overhead` |
   | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
   | Baseline | Unblocked 2-kernel per-pivot elimination (`12,612` launches) | `2153.26` | `2.15x` | `80.93%` | `0.33%` | `1682.5x` | `1.43x` |
-  | **Iter 1 (Kept)** | **Blocked panel LU (`NB=64`, `16`-wide strips, `64x64` GEMM, `393` launches)** | **`45.24`** | **`102.46x`** | **`44.23%`** | **`15.92%`** | `30.05x` | **`0.92x`** |
+  | Iter 1 | Blocked panel LU (`NB=64`, `16`-wide strips, `64x64` GEMM, `393` launches) | `45.24` | `102.46x` | `44.23%` | `15.92%` | `30.05x` | `0.92x` |
   | Iter 2 | 2-level blocked LU (`NB=128, SB=32`, `1,083` launches -> *discarded: launch overhead*) | `82.99` | `55.85x` | `18.35%` | `8.67%` | `10.14x` | `1.97x` |
   | Iter 3 | 1-level `NB=128` (`197` launches -> *discarded: `O(N^2*NB)` panel doubled to `38.2 ms`*) | `55.06` | `84.17x` | `19.33%` | `13.04%` | `15.62x` | `0.94x` |
   | Iter 4 | `NB=64` + `32`-wide strips + swizzled `128x128` GEMM (*discarded: tail waste vs. Iter 1*) | `51.41` | `90.16x` | `40.42%` | `13.92%` | `28.95x` | `0.99x` |
+  | **Iter 5 (v2 Kept)** | **Fused `num_warps=1` `TRTRI` + in-register `tl.dot` TRSM + `NB=128` (`197` launches)** | *pending 5060 Ti (`1.91x` local)* | — | — | — | `~15x` *(est.)* | — |
 
 ---
 
@@ -228,6 +229,7 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
   | Iteration | Change Description | XL Triton (ms) | vs. Numba | Emp % Roof | Alg % Roof | `mem_traffic_amp` | `work_amp` |
   | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
   | Baseline | Flattened `(batch*nb, 9)` with `16x16` `tl.dot` (`395.2 GB/s` — **Near-Optimal**) | `10.68` | `4.48x` | `90.24%` | `88.17%` | `0.997x` | `3.16x` *(`16x16` pad)* |
+  | **v2 (Kept)** | **Added `IS_FP64` exact `for k in range(9)` DFMA branch (fixes `-d float64` crash; FP32 unchanged)** | `10.70` | `4.47x` | `90.04%` | `87.73%` | `0.997x` | `3.16x` |
 
 ---
 
@@ -271,7 +273,8 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
   | Baseline | Per-anti-diagonal kernel (`64,539` launches) | `5544.54` | `0.65x` | `24.47%` | `0.17%` | `10.87x` | `6.68` | `13.12x` |
   | Iter 1 | Single-launch persistent cooperative tiled wavefront (`grid_sync`) + border-only zeroing | `82.29` | `43.51x` | `25.22%` | `11.55%` | `1.09x` | `36.28` | `0.91x` |
   | Iter 2 | `4*num_sms`, `num_warps=1`, 3-offset rotation, split triangles *(2.3x fewer insts, L2-store-bound)* | `83.75` | `42.75x` | `12.67%` | `11.32%` | `1.16x` | `15.77` | `0.97x` |
-  | Iter 3 | Unified coalesced L1 `ad_buf` (**Done — `99.2x` over baseline, `11.2` inst/iop!**) | **`55.92`** | **`64.03x`** | `18.33%` | **`16.96%`** | `1.15x` | **`11.21`** | `0.94x` |
+  | **Iter 3 (Kept)** | **Unified coalesced L1 `ad_buf` (**Done — `99.2x` over baseline, `11.2` inst/iop!**)** | **`55.92`** | **`64.03x`** | `18.33%` | **`16.96%`** | `1.15x` | **`11.21`** | `0.94x` |
+  | Iter 4 (v2) | Single-loop register-carried `w`/`nw` + hoisted `val_a` (*discarded: `-3.1%` locally from `SELP` predicates vs. L1-hit `ad_buf`*) | *discarded* | — | — | — | — | — | — |
 
 ---
 
@@ -283,7 +286,7 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
 * **Validation of $W_{\text{alg}}$:**
   Identical to `smith_waterman` except without the `0` floor (`2` pairwise `max` ops instead of `3`):
   * 1 equality comparison + 3 integer add/subs + 2 pairwise `max` ops $= \mathbf{6\text{ INT\_OP/cell}}$:
-  $$W_{\text{alg}} = 6N^2 \quad \text{INT\_OPs} \quad (6.248 \times 10^9\text{ ops at XL, } N = 32,270; \text{ border init } 2(N+1) \text{ is } 0.001\%).$$
+  $$W_{\text{alg}} = 6N^2 + 2(N + 1) \quad \text{INT\_OPs} \quad (6.248 \times 10^9\text{ ops at XL, } N = 32,270; \text{ border init } 2(N+1) \text{ is } 0.001\%).$$
 * **Validation of $B_{\min}$:**
   `a` ($4N$ B) and `b` ($4N$ B) read once; caller's initial zero `H` is completely overwritten by border init + DP fill (`inout_args = ()`):
   $$B_{\min} = 4\bigl((N + 1)^2 + 2N\bigr)\text{ B} \quad (4165.93\text{ MB at XL}).$$
@@ -307,7 +310,8 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
   | Baseline | Per-anti-diagonal kernel (`64,539` launches) | `6277.64` | `0.32x` | `19.79%` | `0.15%` | `7.56x` | `6.45` | `17.27x` |
   | Iter 1 | Single-launch persistent cooperative tiled wavefront (`grid_sync`, coalesced strip writeback) | `81.31` | `24.96x` | `25.37%` | `11.69%` | `1.09x` | `41.98` | `0.91x` |
   | Iter 2 | `4*num_sms`, `num_warps=1`, 3-offset rotation, split triangles *(2.3x fewer insts, L2-store-bound)* | `83.84` | `24.20x` | `12.76%` | `11.30%` | `1.16x` | `18.53` | `0.97x` |
-  | Iter 3 | Unified coalesced L1 `ad_buf` (**Done — `125.8x` over baseline, `12.8` inst/iop!**) | **`49.92`** | **`40.65x`** | `20.59%` | **`18.99%`** | `1.15x` | **`12.83`** | `0.94x` |
+  | **Iter 3 (Kept)** | **Unified coalesced L1 `ad_buf` (**Done — `125.8x` over baseline, `12.8` inst/iop!**)** | **`49.92`** | **`40.65x`** | `20.59%` | **`18.99%`** | `1.15x` | **`12.83`** | `0.94x` |
+  | Iter 4 (v2) | Same single-loop register-carried `w`/`nw` experiment as `smith_waterman` (*discarded: extra `SELP` predicates vs. L1-hit `ad_buf`*) | *discarded* | — | — | — | — | — | — |
 
 ---
 
@@ -340,6 +344,7 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
   | Iteration | Change Description | XL Triton (ms) | vs. Numba | Emp % Roof | Alg % Roof | `mem_traffic_amp` | `launch_overhead` |
   | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
   | Baseline | `_pagerank_gemv_kernel` + `sum` + `div` (`422.7 GB/s` — **Optimal**) | `493.54` | `22.03x` | `96.52%` | `96.38%` | `1.002x` | `1.00x` |
+  | **v2 (Kept)** | **Fused CTA partial sums + pure-Triton `_pagerank_norm_kernel` (fixes `torch.sum` rule violation; `300 → 200` launches)** | `492.66` | `22.07x` | `96.33%` | `96.28%` | `1.002x` | `1.00x` |
 
 ---
 
@@ -354,16 +359,10 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
           break
       dist[:] = relaxed
   ```
-* **Validation of $W_{\text{alg}}$ (`scope = "per_cycle"`, `cycles = observed_cycles`):**
-  * Each sweep evaluates tropical min-plus matrix-vector multiplication over `graph` $\in \mathbb{R}^{N \times N}$:
-    1. `dist[:, None] + graph`: $N^2$ floating-point additions (`FADD`).
-    2. `np.min(..., axis=0)` combined with `np.minimum(dist, ...)`: $(N - 1)N + N = N^2$ floating-point minimum comparisons (`FMNMX`).
-    $$W_{\text{alg,cycle}} = 2N^2 \quad \text{FLOPs}, \qquad W_{\text{alg,full}} = C_{\text{obs}} \cdot 2N^2.$$
-  * Because `initialize()` generates a $15\%$-dense random directed graph with weights in $[1, 10]$, shortest paths converge in $C_{\text{obs}} \ll N - 1$ sweeps (~5–10 sweeps). In auto-discover mode (`bellman_ford |`), `discover_kernels.py` captures the **exact** executed sweep count $C_{\text{obs}}$ from `_bellman_ford_kernel` launches.
-  * **Hardware Counter Note (`work_amp`):** NVIDIA `ncu`'s FP32 FLOP counter (`fadd + fmul + 2*ffma`) counts SASS `FADD` ($N^2$), **not** SASS `FMNMX` ($N^2$). Therefore, an optimal zero-padding implementation will naturally report `work_amp` $\approx 0.50$.
-* **Validation of $B_{\min}$:**
-  Per sweep, `graph` $(N \times N)$ is streamed once ($1\times$, $3.60\text{ GB}$ FP32 at `XL`, $N = 30,000$) and `dist` $(N)$ is read and updated (`inout_args = ("dist",)` $\implies 2\times$):
-  $$B_{\min,\text{cycle}} = (N^2 + 2N)b, \qquad B_{\min,\text{full}} = C_{\text{obs}}(N^2 + 2N)b.$$
+* **Validation of $W_{\text{alg}}$ and $B_{\min}$ (`scope = "full"`, 1-pass compulsory problem bound):**
+  * Any connected dense SSSP solver without pre-built index structures must inspect every reachable vertex's outgoing row of `graph` $\in \mathbb{R}^{N \times N}$ at least once (`1 × N^2` compulsory read = `3.60 GB` FP32 at `XL`, `N = 30,000`; `inout_args = ("dist",)`):
+    $$W_{\text{alg}} = 2N^2 \quad \text{FLOPs} \;\; (N^2 \text{ adds} + N^2 \text{ mins}), \qquad B_{\min} = (N^2 + 2N)b.$$
+  * **Hardware Counter & Sampling Note:** NVIDIA `ncu`'s FP32 FLOP counter (`fadd + fmul + 2*ffma`) counts SASS `FADD`, not `FMNMX` (`~0.50x` per pass). In addition, `discover_kernels.py` was updated so small-launch-count multi-modal loops (`n <= 8` with strong skew, such as `_bellman_ford_frontier_kernel`'s 4 sweeps `[0.01, 1.27, 8.15, 0.14] ms`) profile all `n` launches rather than extrapolating 1 sample (preventing `mem_traffic_amp < 1.0` underestimation).
 * **Expected Roofline Behavior & Optimization Notes:**
   * $\text{AI}_{\text{alg}} = 0.50\text{ FLOP/B}$ — **DRAM bandwidth-bound**, with two major optimization levers:
     1. **Active-frontier row skipping:** In sweep $s$, only vertices $i$ whose `dist[i]` decreased in sweep $s - 1$ can relax outgoing edges `graph[i, :]`! Maintaining a boolean active mask `changed[i]` skips reading entire `BLOCK_M` row tiles of the $3.6\text{ GB}$ `graph` matrix where no vertex changed (e.g., on sweep 0 only vertex `0` is finite `< INF`, cutting sweep-0 DRAM reads by $\sim 30,000 / \text{BLOCK\_M} \approx 937\times$!).
@@ -418,7 +417,8 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
   | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
   | Baseline | Unconditional dense `N x N` loads (`3` sweeps, `424.2 GB/s`) | `52.47` | `89.20x` | `96.87%` | `94.00%` | `1.001x` | `6.76` |
   | Iter 1 | Frontier + unvisited compaction + Beamer early exit (`0.086 ms` GPU, `15.7x` host sync) | `1.35` | `3456.18x` | `8.61%` | `2426.03%`* | `0.0002x`* | `0.003`* |
-  | Iter 2 | Single-launch persistent cooperative ping-pong BFS (`52 µs` GPU — **Done!**) | **`0.425`** | **`11026.2x`** | `43.39%` | `3858.92%`* | `0.0014x`* | `0.027`* |
+  | Iter 2 | Single-launch persistent cooperative ping-pong BFS (`52 µs` GPU) | `0.425` | `11026.2x` | `43.39%` | `N/A`* | `N/A`* | `N/A`* |
+  | **Iter 3 (v2 Kept)** | **Cached `num_sms` + `persistent_zeros` reuse for `frontier_buf` & `state_buf` (trims Python host allocator overhead)** | *pending 5060 Ti* | — | — | `N/A`* | — | — |
 
 ---
 
@@ -456,7 +456,8 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
   | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
   | Baseline | All-pairs nested tile loop ($O(d_u \cdot d_v)$, `1.75 GB/s`) | `333.52` | `19.87x` | `29.37%` | `0.11%` | `3.82x` | `943.1` |
   | Iter 1 | Vectorized `int64` binary search + disjoint-range skip + CTA reduction | `31.37` | `211.28x` | `54.03%` | `1.19%` | `8.53x` | `166.8` |
-  | Iter 2 | `int32` binary search + sorted early exit (`7.52 TInst/s` = `64.7%` INT peak — **Done!**) | **`24.69`** | **`268.51x`** | **`64.65%`** | `1.50%` | `8.79x` | `146.7` |
+  | **Iter 2 (Kept)** | **`int32` binary search + sorted early exit (`7.52 TInst/s` = `64.7%` INT peak — **Done!**)** | **`24.69`** | **`268.51x`** | **`64.65%`** | `1.50%` | `8.79x` | `146.7` |
+  | Iter 3 (v2) | 3-way early-hit binary search + monotonic `lo` advance (*discarded: `-9.8%` locally; extra predicates hurt INT-issue-bound loop*) | *discarded* | — | — | — | — | — |
 
 ---
 
@@ -523,13 +524,15 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
 * **Pure-Triton Feasibility:**
   * **Partially implementable in pure Triton:** `libsmm_acc` generates exact non-power-of-2 `(m, n, k)` register-blocked CUDA kernels (e.g., exact $22 \times 22 \times 22$ with `0%` padding) via JIT C++/PTX codegen and batches homogeneous triples onto stacks. Triton requires power-of-2 `tl.arange` dimensions, so non-power-of-2 `22` cannot have zero padding; however, replacing `32 x 32 x 32` padded `tl.dot` (`3.077x` FP64 waste) with **exact-K outer-product DFMA on smaller power-of-2 sub-tiles (`SUB = 8`)** eliminates all `K` padding (`K = 22` exact!) and cuts $M \times N$ padding from `3.077x` to `(24/22)^2 = 1.190x` (**$2.58\times$ fewer FP64 FLOPs**).
 * **Optimization Iteration 1 Applied ([dbcsr_triton.py](hpcagent_bench/benchmarks/scientific_computing/sparse_linear_algebra/dbcsr/dbcsr_triton.py)):**
-  * Replaced the `32 x 32` padded FP64 `tl.dot` kernel (`_dbcsr_kernel`, `work_amp = 3.077x`) with `_dbcsr_subtile_kernel` over a `(n_block_rows * n_sub, n_block_cols * n_sub)` sub-tile grid (`SUB` auto-selected in `{4, 8, 16}`; `SUB = 8` for `bs = 22` gives `3x3` sub-tiles of `8x8` and exact `for k in range(0, block_size): acc += a_vec[:, None] * b_vec[None, :]`).
-  * Made block payloads and output precision-generic (supports both `float64` and `float32`) and replaced all 4 host `torch.cumsum` calls with a pure-Triton 2-pass `tl.cumsum` scan (`_triton_exclusive_scan_i32`) for full `test_triton_library_rule.py` compliance.
+  * Replaced the `32 x 32` padded FP64 `tl.dot` kernel (`work_amp = 3.077x`) with `_dbcsr_subtile_kernel` on `SUB = 8` 2D sub-tiles (`3x3` sub-tiles for `bs = 22`, exact-K DFMA `for k in range(block_size)`) + pure-Triton 2-pass `tl.cumsum` scan (`_triton_exclusive_scan_i32`).
+* **v2 Upgrade Applied (`dbcsr_triton.py` — Warp-Aligned 1D `TILE_E = 512` + `GROUP_M = 8` L2 Swizzling):**
+  * Flattening each `bs × bs` output block into warp-aligned 1D power-of-2 tiles (`TILE_E = 512`, `1` CTA/block at `XL` `bs = 22`; `TILE_E = 256`, `3` CTAs/block at `L` `bs = 27`) cuts `XL` `work_amp` from `(24/22)^2 = 1.190x` down to the exact 32-lane SIMT warp multiple `512 / 484 = 1.058x` (`1.205x` bit-identical FP64 speedup measured on local GPU), while `GROUP_M = 8` 2D tile swizzling eliminates `30.4x` L2-thrashing DRAM traffic.
 * **Optimization Log:**
   | Iteration | Change Description | XL Triton (ms) | vs. Numba | Emp % Roof (FP64) | Alg % Roof | `mem_traffic_amp` | `work_amp` |
   | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
   | Baseline | BCSR + BCSC merge with `32x32` padded FP64 `tl.dot` (`367.5 GFLOP/s`) | `891.07` | `19.76x` | `100.83%` | `34.96%` | `12.70x` | `3.077x` |
-  | Iter 1 | Exact-K outer-product DFMA on `SUB=8` sub-tiles + Triton scan (**Now Optimal!**) | `362.89` | `48.52x` | `94.13%` | `86.15%` | `30.40x` | `1.190x` |
+  | Iter 1 | Exact-K outer-product DFMA on `SUB=8` 2D sub-tiles + Triton scan | `362.89` | `48.52x` | `94.13%` | `86.15%` | `30.40x` | `1.190x` |
+  | **Iter 2 (v2 Kept)** | **Warp-aligned 1D `TILE_E=512` (`1` CTA/block) + `GROUP_M=8` L2 swizzling** | *pending 5060 Ti (`1.205x` local)* | — | — | — | `~2–3x` *(est.)* | **`1.058x`** |
 
 ---
 
@@ -577,6 +580,7 @@ Across four structured roofline-driven iterations (`results/after_optimizing_rou
   | Iter 2 | Race-free `num_warps=1` hash (`38.5 ms`) + decoupled binned `int32` `tl.sort` (`4.9 ms`, 80% roof!) | `43.07` | `219.40x` | `25.99%` | `2.85%` | `5.35x` | `280.6` |
   | **Iter 3 (Kept)** | **`BLOCK_R=32` vectorized hash (`NUM_CTAS=256`, `3x` fewer insts) + binned `int32` `tl.sort`** | **`41.06`** | **`230.10x`** | **`30.16%`** | **`2.99%`** | `9.76x` | **`92.4`** |
   | Iter 4 | `NUM_CTAS=72` L2-sized (*discarded: cut DRAM `2.9x` but `2` warps/SM stalled on L2 latency*) | `93.22` | `101.36x` | `4.42%` | `1.32%` | `3.36x` | `92.5` |
+  | Iter 5 (v2) | Lane-interleaved `(NUM_CTAS, TABLE_CAP+32, 32)` scratch (*discarded: `-2.3%` locally at `XL`; row-major keeps intra-lane 128 B linear-probe locality*) | *discarded* | — | — | — | — | — |
 
 ---
 
