@@ -1,7 +1,8 @@
 # High-Level GPU/Triton Kernel Algorithms & Worked Examples
 
-A concise reference explaining the algorithm used in each of our 12 optimized Triton kernels—with a one-sentence intuition, a high-level walkthrough, a small worked example, and a one-sentence explanation of why it suits a GPU / Triton implementation.
+A concise reference explaining the algorithm used in each of our 12 optimized Triton kernels—with what problem it solves, a one-sentence intuition, a high-level walkthrough, a small worked example, and a one-sentence explanation of why it suits a GPU / Triton implementation.
 
+* **GPU & Triton Primer:** [0. GPU Processing Units, Memory Hierarchy & Triton Access](#0-gpu-processing-units-memory-hierarchy--triton-access)
 * **Dense Linear Algebra:** [1. `gaussian`](#1-gaussian-dense_linear_algebra) · [2. `reduce_2d`](#2-reduce_2d-dense_linear_algebra) · [3. `seissol_batched_gemm`](#3-seissol_batched_gemm-dense_linear_algebra)
 * **Dynamic Programming:** [4. `smith_waterman`](#4-smith_waterman-dynamic_programming) · [5. `needleman_wunsch`](#5-needleman_wunsch-dynamic_programming)
 * **Graph Traversal:** [6. `pagerank`](#6-pagerank-graph_traversal) · [7. `bellman_ford`](#7-bellman_ford-graph_traversal) · [8. `bfs`](#8-bfs-graph_traversal) · [9. `triangle_count`](#9-triangle_count-graph_traversal)
@@ -11,10 +12,51 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ---
 
+## 0. GPU Processing Units, Memory Hierarchy & Triton Access
+
+Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SMs`, `32 MB L2`, `16 GB GDDR7` at `~440 GB/s`, `23.3 TFLOP/s` FP32, `~363 GFLOP/s` FP64).
+
+### Execution Hierarchy (Processing Units)
+
+| Hardware / Logical Unit | Scope & Role | Triton Control |
+| :--- | :--- | :--- |
+| **GPU / Grid** | All `36 SMs` running a grid of independent thread blocks (CTAs). | **Direct:** `grid=(...)` launch dimensions; cooperative `grid_sync` via PTX helper. |
+| **SM (Streaming Multiprocessor)** | Independent processor hosting 1+ CTAs, with its own register file, L1/`__shared__` SRAM, and warp schedulers. | **Indirect:** controlled via grid size, `num_warps`, and register/tile size. |
+| **CTA / Thread Block** | One Triton program instance (`tl.program_id`), made of `num_warps × 32` threads on a single SM. | **Direct (primary abstraction):** you write CTA-level tile code, not per-thread code. |
+| **Warp (`32` threads, SIMT)** | Lockstep execution unit executing one instruction across 32 lanes simultaneously. | **Indirect:** `num_warps` sets warps/CTA; no direct per-lane/warp intrinsics. |
+| **FP32 / INT32 Cores** | Standard 32-bit float and integer ALU pipelines (INT64 is emulated at half rate). | **Direct:** standard arithmetic, `tl.dot(..., input_precision="ieee")`. |
+| **FP64 Cores** | 64-bit double-precision units (`1/64` of FP32 throughput on consumer GPUs). | **Direct:** FP64 arithmetic / outer-product DFMA (`dbcsr`, `sptrsv_level`). |
+| **Tensor Cores** | Matrix-multiply hardware for FP16/BF16/TF32 (not used when strict IEEE FP32/FP64 is required). | **Direct:** via `tl.dot` (when TF32/FP16 is allowed). |
+| **DPX Units (Blackwell)** | Single-cycle 3-way integer `min`/`max` instructions (`__vimax3_s32`) for dynamic programming. | **Not accessible** in core Triton. |
+
+### Memory Hierarchy (Fastest → Slowest)
+
+| Memory Level | Scope | Size & Latency (RTX 5060 Ti) | Key Behavior | Triton Access |
+| :--- | :--- | :--- | :--- | :--- |
+| **Registers** | Private to 1 thread | `255 × 32-bit` regs/thread (`~1 cycle`) | Fastest storage; exceeding 255 regs **spills** to slow local memory (L1/L2/DRAM). | **Implicit:** holds tile variables & accumulators (compiler-allocated). |
+| **Shared Memory (`__shared__`)** | Shared inside **1 CTA** (1 SM) | `~100 KB/SM` (`~20–30 cycles`) | Deterministic on-chip SRAM; **zero** traffic leaves the SM; cannot communicate across CTAs. | **Compiler-only:** used internally by `tl.dot`/`tl.trans`; **no user-addressable `__shared__` arrays or shared `atomicCAS`**. |
+| **L1 Cache** | Private to **1 SM** | Shares SRAM pool with `__shared__` | Hardware-managed cache for global loads; **global stores write through to L2**. | **Indirect:** via global `tl.load`/`tl.store` + cache modifiers (`.ca`, `.cg`, `.cs`). |
+| **L2 Cache** | Shared across **all 36 SMs** | `32 MB` (`~200 cycles`) | Cross-CTA coherence point; accessed via `.cg` loads and global atomics. | **Direct (via global pointers):** `.cg` loads, tile swizzling (`GROUP_M`), global atomics. |
+| **Global Memory (GDDR7 DRAM)** | Shared across **all 36 SMs** | `16 GB`, `~440 GB/s` (`~400–600 cycles`) | Must be read/written in coalesced `32 B`/`128 B` bursts; half-duplex read/write bus. | **Direct:** `tl.load`, `tl.store`, `tl.atomic_*`. |
+
+### Summary: What Triton Can vs. Cannot Access
+
+* **What Triton excels at (accessible):** CTA-level 1D/2D tiled loads/stores, register-resident accumulators, kernel fusion, JIT specialization for exact problem sizes (`seissol_batched_gemm`, `dbcsr`), `tl.dot`/`tl.sum`/`tl.cumsum`/`tl.sort`, L2 tile swizzling, `.cg` L2-coherent loads, global atomics, and single-launch persistent cooperative grids (`grid_sync`).
+* **What Triton cannot access (the recurring gaps vs. CUDA/libraries):**
+  1. **User-managed `__shared__` arrays & shared-memory `atomicCAS`** → affects `gaussian` (diagonal panel), `smith_waterman` / `needleman_wunsch` (`64×64` DP tiles), `triangle_count` (32-sample search cache), and `spgemm_hash` (per-warp hash tables).
+  2. **Explicit warp intrinsics (`__shfl_*_sync`, `__ballot_sync`, `__any_sync`)** → affects `smith_waterman`, `needleman_wunsch`, `bfs`, and `triangle_count`.
+  3. **Blackwell DPX intrinsics (`__vimax3_s32`)** → affects `smith_waterman` and `needleman_wunsch`.
+  4. **Thread/warp-level independent spin-waiting (sync-free scheduling)** — Triton is CTA-synchronous → affects `sptrsv_level` (forces global `grid_sync` barriers).
+  5. **Non-power-of-2 tile dimensions** — `tl.arange` requires powers of 2 → forces padding in `seissol_batched_gemm` (`9 → 16`) and `dbcsr` (`484 → 512`).
+  6. **C++-speed sub-100 µs kernel launches** — Python/Triton dispatch floor is `~0.34 ms` → dominates `bfs` (`52 µs` GPU work).
+
+---
+
 ## Dense Linear Algebra
 
 ### 1. `gaussian` (`dense_linear_algebra`)
 
+* **Problem Solved:** Reduces a diagonally dominant linear system $Ax = b$ in place to upper-triangular form ($Ux = b'$) via forward Gaussian elimination without pivoting.
 * **Intuition:** Eliminates the matrix in chunks of 128 rows at a time—inverting each small diagonal block so the rest of the strip and remaining matrix can be updated with fast matrix multiplications instead of row-by-row passes.
 * **High-Level Algorithm (Right-Looking Blocked LU + Explicit Triangular Inversion):**
   Instead of eliminating one pivot row at a time (`N - 1` sequential passes over the entire matrix), the matrix $A$ and vector $b$ are partitioned into panels of width `NB` (`128` in FP32). Each outer step executes four stages:
@@ -41,6 +83,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 2. `reduce_2d` (`dense_linear_algebra`)
 
+* **Problem Solved:** Computes the sum of every row in a 2D matrix (`out[i] = sum_j matrix[i, j]`).
 * **Intuition:** Assigns each GPU block a group of rows, streams across their columns in contiguous chunks while keeping a running sum in registers, and writes out one total per row.
 * **High-Level Algorithm (2D-Tiled Row Reduction):**
   Computes `out[i] = sum_j matrix[i, j]` by assigning each Triton program (CTA) a horizontal strip of `BLOCK_M` rows. Each CTA loops across the `M` columns in coalesced chunks of width `BLOCK_K`, accumulates the `BLOCK_M × BLOCK_K` tile into a register accumulator vector via `tl.sum(tile, axis=1)`, and performs a single coalesced write of `BLOCK_M` results to `out`.
@@ -57,6 +100,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 3. `seissol_batched_gemm` (`dense_linear_algebra`)
 
+* **Problem Solved:** Updates a batch of small dense matrices $Q_b \mathrel{+}= I_b \cdot \text{star}$ using a single shared $9 \times 9$ operator matrix `star` (SeisSol ADER-DG seismic wave simulation step).
 * **Intuition:** Stacks all batched small matrices into one tall list of 9-element rows, caches the shared 9×9 multiplier once per GPU block, and streams through the rows to multiply and add in a single pass.
 * **High-Level Algorithm (Row-Flattened Tall-Skinny Fused GEMM):**
   Computes $Q_b \mathrel{+}= I_b \cdot \text{star}$ across `batch` elements of shape `(84, 9)` sharing the same tiny `(9, 9)` matrix `star`. Because the batched dimension is contiguous in memory, `(batch, 84, 9)` is viewed as one tall-skinny `(batch * 84, 9)` matrix. Each CTA owns `BLOCK_M` rows, loads the entire `9 × 9` (`324 B`) `star` matrix **once** into registers/L1, streams its `BLOCK_M × 9` slice of `I`, multiplies via `tl.dot` (padded to `16 × 16` in FP32, or exact DFMA outer-product in FP64), and fuses the `Q += prod` accumulation in one pass.
@@ -74,6 +118,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 4. `smith_waterman` (`dynamic_programming`)
 
+* **Problem Solved:** Computes the full local sequence-alignment dynamic programming score table $H$ between two sequences (scoring the best-matching local subsequences).
 * **Intuition:** Sweeps across the alignment grid in tiled diagonal waves—computing match scores on the fly, keeping only the two previous diagonals in fast scratch memory, and clamping negative scores to zero for local alignment.
 * **High-Level Algorithm (Single-Launch Persistent 2D-Tiled Anti-Diagonal Wavefront):**
   Computes the full local sequence-alignment table $H_{i,j} = \max(0,\; H_{i-1,j-1} + s(a_i,b_j),\; H_{i-1,j} + g,\; H_{i,j-1} + g)$ without materializing an $N \times N$ substitution matrix (`s(a_i, b_j)` is evaluated on the fly). The DP grid is partitioned into `TILE × TILE` (`64 × 64`) tiles swept along **tile anti-diagonals** inside one persistent cooperative kernel (`grid_sync` between tile waves). Inside each tile, all cells along local anti-diagonal `d = r + c` are independent and computed in parallel as a 1D vector, reading `d - 1` and `d - 2` from a unified L1-resident scratch buffer `ad_buf[(r + c) * S + r]` before writing completed rows back to `H` in coalesced row-major strips.
@@ -96,6 +141,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 5. `needleman_wunsch` (`dynamic_programming`)
 
+* **Problem Solved:** Computes the full global sequence-alignment dynamic programming score table $H$ between two sequences (aligning both sequences end-to-end).
 * **Intuition:** Sweeps across the alignment grid in the same tiled diagonal waves as `smith_waterman`, but starts from gap-penalized borders and keeps negative scores to align both sequences end-to-end.
 * **High-Level Algorithm (Single-Launch Persistent 2D-Tiled Anti-Diagonal Wavefront):**
   Computes the full global sequence-alignment table $H_{i,j} = \max(H_{i-1,j-1} + s(a_i,b_j),\; H_{i-1,j} + g,\; H_{i,j-1} + g)$ with gap-penalty borders $H_{0,j} = j \cdot g$ and $H_{i,0} = i \cdot g$. Uses the exact same on-the-fly substitution, single-launch persistent cooperative `TILE = 64` tile-wavefront (`grid_sync`), unified L1-resident `ad_buf` anti-diagonal staging, and coalesced row-strip writeback as `smith_waterman`, omitting only the `max(0, ·)` local clamp.
@@ -119,6 +165,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 6. `pagerank` (`graph_traversal`)
 
+* **Problem Solved:** Computes node importance scores on a directed graph via 100 iterations of dense damped PageRank power iteration.
 * **Intuition:** Repeatedly streams the transition matrix row by row against the cached rank vector to compute each page's damped score and partial sum, then rescales all scores so they sum to one.
 * **High-Level Algorithm (100% Pure-Triton Fused 2D-Tiled GEMV + L1 Normalization):**
   Runs 100 dense power iterations $\text{rank}^{(t+1)} = \frac{\tau + d \cdot (T \cdot \text{rank}^{(t)})}{\|\cdot\|_1}$ using two pure-Triton kernels per iteration:
@@ -138,6 +185,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 7. `bellman_ford` (`graph_traversal`)
 
+* **Problem Solved:** Finds the shortest-path distances from a single source vertex to all other vertices in a weighted graph given as a dense adjacency matrix.
 * **Intuition:** Tracks only the nodes whose shortest distance just improved and streams only their rows of the weight matrix to relax outgoing edges until no distances change.
 * **High-Level Algorithm (Active-Frontier Dense Min-Plus Relaxation):**
   Finds shortest-path distances from `source` on a dense $N \times N$ weight matrix without scanning all $N$ rows every iteration or allocating an $N \times N$ temporary array. Between sweeps, only vertices whose distance strictly improved are compacted into `active_u`. In each sweep, CTAs tile `(active_u, all_destinations)` into `BLOCK_M × BLOCK_N` tiles, streaming only the active rows of `graph` in coalesced chunks to compute `new_dist[v] = min(dist[v], min_{u in active} (dist[u] + graph[u, v]))`, stopping when `active_u` is empty.
@@ -155,6 +203,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 8. `bfs` (`graph_traversal`)
 
+* **Problem Solved:** Computes the minimum hop count (unweighted shortest-path distance) from a source vertex to all reachable vertices in a graph stored as a dense adjacency matrix.
 * **Intuition:** Runs all BFS levels in one GPU launch where groups of unvisited nodes scan active frontier rows and stop as soon as every node in the group finds a single visited neighbor.
 * **High-Level Algorithm (Single-Launch Persistent Cooperative Bottom-Up Early-Exit BFS):**
   Computes unweighted shortest-path hop distances on a dense $N \times N$ adjacency matrix inside **one persistent cooperative kernel** (`grid_sync` between levels, ping-pong on-device frontier queues). At each level, CTAs partition destination vertices into tiles of `BLOCK_N` columns:
@@ -177,6 +226,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 9. `triangle_count` (`graph_traversal`)
 
+* **Problem Solved:** Counts the total number of triangles (3-cliques) in a graph represented as a directed CSR adjacency list.
 * **Intuition:** Assigns edges to GPU warps and has all 32 threads simultaneously binary-search the shorter neighbor list inside the longer one to count common neighbors (triangles).
 * **High-Level Algorithm (Edge-Parallel Warp-Vectorized `int32` Binary Search):**
   Counts triangles in a directed CSR DAG by intersecting the sorted neighbor lists $N(u)$ and $N(v)$ for every edge $e = (u, v)$. Each single-warp CTA (`num_warps = 1`, `BLOCK_U = 32`) loops over edges in a grid-stride fashion:
@@ -199,6 +249,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 10. `sptrsv_level` (`sparse_linear_algebra`)
 
+* **Problem Solved:** Solves a sparse lower-triangular linear system $Lx = b$ for $x$ using a precomputed dependency-level schedule.
 * **Intuition:** Keeps the GPU alive in one launch and marches through pre-grouped independent rows level by level—solving all rows in a level in parallel, syncing through L2 cache, and advancing to the next level.
 * **High-Level Algorithm (Single-Launch Persistent Cooperative Level-Scheduled Solver):**
   Solves lower-triangular $L x = b$ where precomputed dependency levels (`level_ptr`, `perm`) group independent rows that can be solved simultaneously. Instead of launching one kernel per level from Python (`2,367` launches), **all levels execute inside one persistent cooperative kernel** (`grid = 2 * num_sms`):
@@ -219,6 +270,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 11. `dbcsr` (`sparse_linear_algebra`)
 
+* **Problem Solved:** Multiplies two block-sparse FP64 matrices $C = A \cdot B$ composed of small dense `bs × bs` blocks into a dense output matrix $C$ (used in quantum chemistry / CP2K).
 * **Intuition:** Sorts non-empty blocks so each output block walks a two-pointer merge over matching inner blocks, accumulating all block products in registers before writing the final block to memory once.
 * **High-Level Algorithm (BCSR × BCSC Output-Stationary Two-Pointer Merge with 1D Warp-Aligned Tiling):**
   Multiplies two block-sparse FP64 matrices $C = A \cdot B$ of small `bs × bs` (`22 × 22`) blocks into dense output $C$:
@@ -240,6 +292,7 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 
 ### 12. `spgemm_hash` (`sparse_linear_algebra`)
 
+* **Problem Solved:** Computes the sorted boolean sparsity pattern (CSR row pointers and column indices, without numeric values) of the sparse matrix product $C = A \cdot B$.
 * **Intuition:** Gives each of the 32 threads in a warp its own row and private hash table to deduplicate nonzero column products in two passes (count, then fill), followed by sorting rows in size-matched bins.
 * **High-Level Algorithm (Two-Pass 32-Row-Per-Warp Vectorized L2 Hash + Decoupled Binned `tl.sort`):**
   Computes the sorted boolean CSR sparsity pattern of $C = A \cdot B$ in four stages:
