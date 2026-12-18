@@ -54,7 +54,7 @@ bfs                               |
 triangle_count                    | _triangle_count_kernel
 
 # graphical_models
-hmm_forward                       | _hmm_init_kernel, _hmm_scale_kernel, _hmm_step_kernel, _hmm_scale_kernel
+hmm_forward                       | 
 
 # map_reduce
 histogram_equalization            |
