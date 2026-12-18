@@ -499,11 +499,17 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
     "hmm_forward": ModelSpec(
         category="graphical_models",
         op_kind="FLOP",
-        scope="per_cycle",
-        cycles=lambda p, e: float(max(1, p["T"] - 1)),
-        w_alg=lambda p, e: float(2 * (p["K"] ** 2) + 3 * p["K"]),
-        b_min=lambda p, e, ab, fp_b: float(ab.get("trans", p["K"] * p["K"] * fp_b) + 3 * p["K"] * fp_b),
-        rationale="Per HMM timestep: K x K transition matvec (2K^2) + emission multiply (K) + scaling sum & div (2K); streams trans + alpha + emit col.",
+        scope="full",
+        w_alg=lambda p, e: float(
+            max(0, p["T"] - 1) * (2 * (p["K"] ** 2) + 2 * p["K"] - 1)
+            + (2 * p["K"] - 1)
+        ),
+        b_min=lambda p, e, ab, fp_b: float(
+            (1 if p["K"] <= 64 else (max(1, p["T"] - 1) + 1) // 2)
+            * ab.get("trans", p["K"] * p["K"] * fp_b)
+            + 3 * max(1, p["T"]) * p["K"] * fp_b
+        ),
+        rationale="Bidirectional meet-in-the-middle HMM forward (hmm_forward_algo.py): (T-1) steps x (2K^2 + 2K - 1) FLOPs + init (2K - 1); reads trans ceil((T-1)/2) times for K > 64 (halving sequential DRAM traffic) and once for K <= 64 (single-CTA persistent kernel), with fused on-the-fly normalization.", 
     ),
     # --------------------------------------------------------------------------
     # map_reduce
@@ -578,15 +584,15 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
         category="n_body_methods",
         op_kind="FLOP",
         scope="full",
-        w_alg=lambda p, e: float(22 * (p["N"] ** 2)),
-        rationale="All-pairs N^2 Lennard-Jones force evaluation: ~22 FLOPs/pair (distance r^2, r^-6, force scalar, 3D force accumulation).",
+        w_alg=lambda p, e: float(20 * (p["N"] ** 2) + 3 * p["N"]),
+        rationale="All-pairs N^2 Lennard-Jones force evaluation with hoisted prefactor: 20 FLOPs/pair (dx/dy/dz=3, r^2=5, 1/r^2=1, r^-6=2, fpair=3, 3D force accum=6) + 3N final prefactor muls.",
     ),
     "gem": ModelSpec(
         category="n_body_methods",
         op_kind="FLOP",
         scope="full",
-        w_alg=lambda p, e: float(14 * p["npoints"] * p["natoms"]),
-        rationale="Direct screened Coulomb sum over npoints*natoms pairs: ~14 FLOPs/pair (dx/dy/dz, r=sqrt, exp(-kappa*r), q*exp/(diel*r), sum).",
+        w_alg=lambda p, e: float(15 * p["npoints"] * p["natoms"] + p["npoints"]), 
+        rationale="Direct screened Coulomb sum with hoisted 1/diel: 15 FLOPs/pair (dx/dy/dz=3, r=sqrt(r^2)=6, -kappa*r=1, exp=1, q/r=1, mul=1, sum=1) + npoints final inv_diel muls.",
     ),
     "particle_drift_kick": ModelSpec(
         category="n_body_methods",
@@ -600,9 +606,16 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
         category="n_body_methods",
         op_kind="FLOP",
         scope="full",
-        w_alg=lambda p, e: float(67 * p["np_particles"] * p["nsteps"]),
+        w_alg=lambda p, e: float(
+            p["np_particles"]
+            * (
+                (46 * p["nsteps"] + 17)
+                if int(p.get("momentum_push_type", 0)) == 0
+                else (48 * p["nsteps"] + 11)
+            )
+        ),
         inout_args=("ux", "uy", "uz"),
-        rationale="Relativistic Boris pusher: 2 half-E kicks (12) + gamma (9) + magnetic rotation vectors (22) + 2 cross products (24) = 67 FLOPs/particle/step.",
+        rationale="Relativistic Boris pusher with hoisted E/B scaling and Rodrigues rotation: FULL mode = 46 FLOPs/step (fused 2*dE kick + 1 div + 1 sqrt) + 17 hoisted FLOPs/particle; FIRST/SECOND_HALF = 48 FLOPs/step (1 div) + 11 hoisted FLOPs/particle.",
     ),
     "lavamd": ModelSpec(
         category="n_body_methods",
@@ -611,10 +624,10 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
         w_alg=lambda p, e: float(
             (p["n_boxes"] + e.get("neighbor_boxes_sum", p["n_boxes"] * p["max_neighbors"]))
             * (p["particles_per_box"] ** 2)
-            * 20
+            * 16
         ),
         inout_args=("fv",),
-        rationale="Home + neighbor box particle pairs (ppb^2 per box pair), ~20 FLOPs/pair (r^2, exp, dx/dy/dz, 4 weighted force accumulations); fv accumulated in place.",
+        rationale="Home + neighbor box particle pairs (ppb^2 per box pair) with pre-scaled a2 and factored 2*(acc0*ri - sum_j): 16 FLOPs/pair (arg=7, exp=1, q*vij=1, 4 accumulations=7); fv accumulated in place.",
     ),
     # --------------------------------------------------------------------------
     # sparse_linear_algebra
@@ -808,22 +821,22 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
         category="structured_grids",
         op_kind="FLOP",
         scope="full",
-        w_alg=lambda p, e: float((12 * p["R"] + 1) * (p["N"] ** 3)),
-        rationale="3D star stencil of radius R: 1 center mul + 6*R neighbor FMAs = (12R+1) FLOPs per N^3 cell.",
+        w_alg=lambda p, e: float((7 * p["R"] + 1) * (p["N"] ** 3)),
+        rationale="3D isotropic star stencil of radius R with factored radius weight w_dist[r-1]: 1 center mul + R*(5 neighbor adds + 1 FMA) = (7R+1) FLOPs per N^3 cell.",
     ),
     "stencil_4d": ModelSpec(
         category="structured_grids",
         op_kind="FLOP",
         scope="full",
-        w_alg=lambda p, e: float((12 * p["R"] + 1) * p["B"] * (p["N"] ** 3)),
-        rationale="Batched 4D star stencil of radius R: (12R+1) FLOPs per B*N^3 cell.",
+        w_alg=lambda p, e: float((7 * p["R"] + 1) * p["B"] * (p["N"] ** 3)),
+        rationale="Batched 4D isotropic star stencil of radius R with factored radius weight: (7R+1) FLOPs per B*N^3 cell.",
     ),
     "vector_stencil_4d": ModelSpec(
         category="structured_grids",
         op_kind="FLOP",
         scope="full",
-        w_alg=lambda p, e: float((12 * p["R"] + 1) * p["B"] * (p["N"] ** 3)),
-        rationale="Vector-valued 4D star stencil of radius R: (12R+1) FLOPs per N^3*B cell.",
+        w_alg=lambda p, e: float((7 * p["R"] + 1) * p["B"] * (p["N"] ** 3)),
+        rationale="Vector-valued 4D isotropic star stencil of radius R with factored radius weight: (7R+1) FLOPs per N^3*B cell.",
     ),
     # --------------------------------------------------------------------------
     # unstructured_grids
@@ -854,7 +867,7 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
         category="unstructured_grids",
         op_kind="FLOP",
         scope="full",
-        w_alg=lambda p, e: float(2 * p["nnbr"] * p["nblks"] * p["nlev"] * p["nproma"]),
+         w_alg=lambda p, e: float(2 * p["nnbr"] * p["nblks"] * p["nlev"] * p["nproma"]),
         inout_args=("out", "out_semi"),
         rationale="Two atomic scatter additions per neighbor across nnbr neighbors: 2*nnbr FLOPs per point; out and out_semi updated in place.",
     ),
