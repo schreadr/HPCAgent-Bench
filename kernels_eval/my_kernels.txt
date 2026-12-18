@@ -1,19 +1,19 @@
-# dense_linear_algebra
-gaussian
-reduce_2d
-seissol_batched_gemm
+# graphical_models
+hmm_forward
 
-# dynamic_programming
-smith_waterman
-needleman_wunsch
+# n_body_methods
+force_lj
+gem
+particle_drift_kick
+warpx_boris_push
+lavamd
 
-# graph_traversal
-pagerank
-bellman_ford
-bfs
-triangle_count
+# structured_grids
+stencil_3d
+stencil_4d
+vector_stencil_4d
 
-# sparse_linear_algebra
-sptrsv_level
-dbcsr
-spgemm_hash
+# unstructured_grids
+icon_edge_grad_w
+icon_gather
+icon_scatter
