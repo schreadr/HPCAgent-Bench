@@ -1487,7 +1487,7 @@ def _fmt_duration_s(sec: Optional[float]) -> str:
     if sec is None or sec <= 0:
         return "N/A"
     if sec < 1e-3:
-        return f"{sec * 1e6:.0f} us"
+        return f"{sec * 1e6:.0f} µs"
     if sec < 1e-2:
         return f"{sec * 1e3:.2f} ms"
     return f"{sec * 1e3:.1f} ms"
@@ -1723,8 +1723,8 @@ def plot_launch_overhead(
 
     y_pos = np.arange(len(names))
     bar_h = 0.54 if len(names) <= 3 else 0.66
-    ax.barh(y_pos, gpu_pcts, height=bar_h, color="#2563eb", edgecolor="white", linewidth=0.7, label="GPU Active Time (%)", zorder=3)
-    ax.barh(y_pos, ovh_pcts, left=gpu_pcts, height=bar_h, color="#dc2626", alpha=0.86, edgecolor="white", linewidth=0.7, label="Launch Overhead (%)", zorder=3)
+    ax.barh(y_pos, gpu_pcts, height=bar_h, color="#2563eb", edgecolor="white", linewidth=0.7, label="GPU Active Time", zorder=3)
+    ax.barh(y_pos, ovh_pcts, left=gpu_pcts, height=bar_h, color="#dc2626", alpha=0.86, edgecolor="white", linewidth=0.7, label="Launch Overhead", zorder=3)
 
     ax.set_yticks(y_pos)
     ax.set_yticklabels(names, fontsize=10.0)
@@ -1732,13 +1732,17 @@ def plot_launch_overhead(
     ax.set_xticks([0, 20, 40, 60, 80, 100])
     ax.set_xticklabels(["0%", "20%", "40%", "60%", "80%", "100%"])
 
-    for idx in range(len(ranked)):
+    for idx, p in enumerate(ranked):
+        r_val = max(1.0, p.launch_overhead_ratio or 1.0)
+        wall_s = p.full_call_time_s or 0.0
+        gpu_s = p.device_time_s_for_launch or (wall_s / r_val if r_val > 0 else 0.0)
+        ovh_s = max(0.0, wall_s - gpu_s)
         g_pct = gpu_pcts[idx]
         h_pct = ovh_pcts[idx]
         if g_pct >= 8.0:
-            ax.text(g_pct / 2.0, idx, f"{g_pct:.0f}%", va="center", ha="center", color="white", fontsize=8.8, fontweight="bold", zorder=4)
+            ax.text(g_pct / 2.0, idx, _fmt_duration_s(gpu_s), va="center", ha="center", color="white", fontsize=8.8, fontweight="bold", zorder=4)
         if h_pct >= 8.0:
-            ax.text(g_pct + h_pct / 2.0, idx, f"{h_pct:.0f}%", va="center", ha="center", color="white", fontsize=8.8, fontweight="bold", zorder=4)
+            ax.text(g_pct + h_pct / 2.0, idx, _fmt_duration_s(ovh_s), va="center", ha="center", color="white", fontsize=8.8, fontweight="bold", zorder=4)
 
     ax.set_xlabel("Share of End-to-End Wall Time (%)", fontsize=10.5)
     ax.set_title("Triton Kernels - Launch Overhead", fontsize=12.0, fontweight="bold", pad=10)
