@@ -1,23 +1,31 @@
-# Roofline input file: kernels added in commits 7797bd68a..952873321 (12 benchmarks)
+# Roofline input file: ALL GPU kernel calls in the Triton implementations
+# (actual Triton kernels + PyTorch/cuBLAS/cuSOLVER/CUB calls).
 #
-# Usage: sbatch rooflining/profile_roofline.sh rooflining/benchmarks_my_kernels.txt
+# - Pure-Triton benchmarks and known PyTorch pairs list explicit subkernels.
+# - Benchmarks with empty right-hand sides (`benchmark |`) auto-discover their
+#   minimal unique GPU kernel set + exact call-count weights in 1 warmed-up
+#   call via `rooflining/discover_kernels.py` (torch.profiler), profile 1
+#   invocation per unique kernel via `ncu --kernel-id`, and log everything to
+#   stdout and `<OUT_DIR>/profiled_kernels.log`.
+#
+# Usage: sbatch rooflining/profile_roofline.sh rooflining/benchmarks_all_kernels.txt
 
-# dense_linear_algebra
-gaussian                          |
-reduce_2d                         | _row_reduce_kernel
-seissol_batched_gemm              | _seissol_gemm_kernel
+# graphical_models
+hmm_forward                       | 
 
-# dynamic_programming
-smith_waterman                    |
-needleman_wunsch                  |
+# n_body_methods
+force_lj                          | _force_lj_kernel
+gem                               | _gem_kernel
+particle_drift_kick               | _particle_drift_kick_kernel
+warpx_boris_push                  | _boris_push_kernel
+lavamd                            |
 
-# graph_traversal
-pagerank                          | _pagerank_gemv_kernel, reduce_kernel, elementwise_kernel
-bellman_ford                      |
-bfs                               |
-triangle_count                    | _triangle_count_kernel
+# structured_grids
+stencil_3d                        | _stencil3d_kernel
+stencil_4d                        | _stencil4d_kernel
+vector_stencil_4d                 | _vector_stencil4d_kernel
 
-# sparse_linear_algebra
-sptrsv_level                      |
-dbcsr                             |
-spgemm_hash                       |
+# unstructured_grids
+icon_edge_grad_w                  | _icon_edge_grad_w_kernel
+icon_gather                       | _icon_gather_kernel
+icon_scatter                      | _icon_scatter_kernel
