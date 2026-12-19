@@ -8,8 +8,19 @@ import torch
 import triton
 import triton.language as tl
 
-BLOCK = 1024
-
+# Autotune Block Size
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK": 1024}, num_warps=8),
+        triton.Config({"BLOCK": 1024}, num_warps=4),
+        triton.Config({"BLOCK": 512}, num_warps=4),
+        triton.Config({"BLOCK": 256}, num_warps=4),
+        triton.Config({"BLOCK": 256}, num_warps=2),
+        triton.Config({"BLOCK": 128}, num_warps=2),
+    ],
+    key=["width"],
+    cache_results=True
+)
 
 @triton.jit
 def add_item_kernel(prev, ways, v, width, BLOCK: tl.constexpr):
@@ -25,9 +36,9 @@ def kernel(items, target, count, N):
     prev = torch.zeros(width, dtype=torch.int64)
     prev[0] = 1
     ways = torch.empty_like(prev)
-    grid = (triton.cdiv(width, BLOCK),)
+    grid = lambda meta: (triton.cdiv(width, meta["BLOCK"]),)
     for v in items[: int(N)].tolist():
         if v <= goal:
-            add_item_kernel[grid](prev, ways, v, width, BLOCK=BLOCK)
+            add_item_kernel[grid](prev, ways, v, width)
             prev, ways = ways, prev
-    count[0] = prev[goal]
+    count[0] = prev[goal].item()
