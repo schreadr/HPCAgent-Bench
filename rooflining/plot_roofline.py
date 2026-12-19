@@ -1120,10 +1120,10 @@ DOMAIN_META: Dict[str, Dict[str, str]] = {
         "unit_short": "FLOP",
         "rate_g": "GFLOP/s",
         "rate_t": "TFLOP/s",
-        "x_emp": "Arithmetic Intensity (FP32 FLOP / DRAM Byte)",
-        "y_emp": "Achieved Performance (FP32 GFLOP/s)",
-        "x_alg": "Algorithmic Intensity (FP32 FLOP / Compulsory Byte)",
-        "y_alg": "Useful Performance (FP32 GFLOP/s)",
+        "x_emp": "Arithmetic Intensity [FLOP/byte]",
+        "y_emp": "Performance [GFLOP/s]",
+        "x_alg": "Arithmetic Intensity [FLOP/byte]",
+        "y_alg": "Useful Performance [GFLOP/s]",
     },
     "fp64": {
         "label": "FP64",
@@ -1131,10 +1131,10 @@ DOMAIN_META: Dict[str, Dict[str, str]] = {
         "unit_short": "FLOP",
         "rate_g": "GFLOP/s",
         "rate_t": "TFLOP/s",
-        "x_emp": "Arithmetic Intensity (FP64 FLOP / DRAM Byte)",
-        "y_emp": "Achieved Performance (FP64 GFLOP/s)",
-        "x_alg": "Algorithmic Intensity (FP64 FLOP / Compulsory Byte)",
-        "y_alg": "Useful Performance (FP64 GFLOP/s)",
+        "x_emp": "Arithmetic Intensity [FLOP/byte]",
+        "y_emp": "Performance [GFLOP/s]",
+        "x_alg": "Arithmetic Intensity [FLOP/byte]",
+        "y_alg": "Useful Performance [GFLOP/s]",
     },
     "fp16": {
         "label": "FP16",
@@ -1142,21 +1142,21 @@ DOMAIN_META: Dict[str, Dict[str, str]] = {
         "unit_short": "FLOP",
         "rate_g": "GFLOP/s",
         "rate_t": "TFLOP/s",
-        "x_emp": "Arithmetic Intensity (FP16 FLOP / DRAM Byte)",
-        "y_emp": "Achieved Performance (FP16 GFLOP/s)",
-        "x_alg": "Algorithmic Intensity (FP16 FLOP / Compulsory Byte)",
-        "y_alg": "Useful Performance (FP16 GFLOP/s)",
+        "x_emp": "Arithmetic Intensity [FLOP/byte]",
+        "y_emp": "Performance [GFLOP/s]",
+        "x_alg": "Arithmetic Intensity [FLOP/byte]",
+        "y_alg": "Useful Performance [GFLOP/s]",
     },
     "int": {
-        "label": "Integer / Instruction",
+        "label": "INT",
         "roof_color": "#334155",
         "unit_short": "Inst",
         "rate_g": "GInst/s",
         "rate_t": "TInst/s",
-        "x_emp": "Instruction Intensity (Thread Inst / DRAM Byte)",
-        "y_emp": "Achieved Instruction Rate (GInst/s)",
-        "x_alg": "Algorithmic Intensity (Int Op / Compulsory Byte)",
-        "y_alg": "Useful Operation Rate (GIntOp/s)",
+        "x_emp": "Arithmetic Intensity [Inst/byte]",
+        "y_emp": "Performance [GInst/s]",
+        "x_alg": "Arithmetic Intensity [IntOp/byte]",
+        "y_alg": "Useful Performance [GIntOp/s]",
     },
 }
 
@@ -1335,6 +1335,8 @@ def _place_labels_non_overlapping(
     y_min: float,
     y_max: float,
     fontsize: float = 8.0,
+    peak_gops: Optional[float] = None,
+    peak_gbs: Optional[float] = None,
 ) -> None:
     """
     Deterministic log-space label placement that avoids overlapping other labels
@@ -1441,12 +1443,23 @@ def _place_labels_non_overlapping(
                 if (x0 - 0.012) <= mu <= (x1 + 0.012) and (y0 - 0.014) <= mv <= (y1 + 0.014):
                     mk_penalty += 15.0
 
+            # Keep kernel labels strictly underneath the Hardware Roof so they never collide
+            # with the "Memory Roofline" or "Compute Roofline" annotations placed above it.
+            roof_penalty = 0.0
+            if peak_gops is not None and peak_gbs is not None:
+                for u_chk in (x0, 0.5 * (x0 + x1), x1):
+                    x_chk = 10 ** (lx_min + u_chk * dx_span)
+                    y_top_chk = 10 ** (ly_min + y1 * dy_span)
+                    roof_y = min(peak_gops, peak_gbs * x_chk)
+                    if y_top_chk > roof_y * 0.90:
+                        roof_penalty += 80.0
+
             dist_penalty = 1.5 * math.hypot(du, dv) + 0.01 * idx_c
-            cost = out_penalty + box_penalty + mk_penalty + dist_penalty
+            cost = out_penalty + box_penalty + mk_penalty + roof_penalty + dist_penalty
             if cost < best_cost:
                 best_cost = cost
                 best_choice = (tu, tv, ha, va, (x0, y0, x1, y1), math.hypot(du, dv))
-                if out_penalty == 0.0 and box_penalty == 0.0 and mk_penalty == 0.0:
+                if out_penalty == 0.0 and box_penalty == 0.0 and mk_penalty == 0.0 and roof_penalty == 0.0:
                     break
 
         tu, tv, ha, va, box, dist = best_choice
@@ -1474,7 +1487,7 @@ def _fmt_duration_s(sec: Optional[float]) -> str:
     if sec is None or sec <= 0:
         return "N/A"
     if sec < 1e-3:
-        return f"{sec * 1e6:.0f} us"
+        return f"{sec * 1e6:.0f} µs"
     if sec < 1e-2:
         return f"{sec * 1e3:.2f} ms"
     return f"{sec * 1e3:.1f} ms"
@@ -1489,12 +1502,10 @@ def plot_single_domain_roofline(
     title: str,
     plot_kind: str = "empirical",  # "empirical" or "algorithmic" (never mixed)
     color_by_category: bool = True,
-    omitted_notes: Optional[List[str]] = None,
 ) -> bool:
     """
-    Render a standard, single-domain (FP32, FP64, FP16, or Integer/Instruction)
-    GPU Roofline chart. Never mixes precisions, FLOP/INST units, or empirical
-    and algorithmic points on the same chart.
+    Render a clean, single-domain (FP32, FP64, FP16, or INT) GPU Roofline chart.
+    Never mixes precisions, FLOP/INST units, or empirical and algorithmic points.
     """
     if not points:
         return False
@@ -1504,7 +1515,7 @@ def plot_single_domain_roofline(
     if use_alg and domain == "int":
         meta = {
             **base_meta,
-            "label": "INT32 ALU",
+            "label": "INT",
             "unit_short": "IntOp",
             "rate_g": "GIntOp/s",
             "rate_t": "TIntOp/s",
@@ -1530,11 +1541,11 @@ def plot_single_domain_roofline(
     y_min = 10 ** math.floor(math.log10(min(min(perfs), peak_gops * 5e-4)))
     y_max = peak_gops * 3.0
 
-    # Extra width when placing a category legend outside the axes
+    # Color by dwarf ONLY if multiple dwarfs are present; otherwise use a single uniform color.
     cats_present = sorted({p.category for p in points})
-    external_legend = color_by_category and len(cats_present) > 1
-    fig_w = 12.2 if external_legend else 10.2
-    fig_h = 6.6
+    use_dwarf_colors = color_by_category and len(cats_present) > 1
+    fig_w = 11.8 if use_dwarf_colors else 10.0
+    fig_h = 6.4
     fig, ax = plt.subplots(figsize=(fig_w, fig_h))
 
     x_vals = np.logspace(math.log10(x_min), math.log10(x_max), 600)
@@ -1546,15 +1557,14 @@ def plot_single_domain_roofline(
     ax.axvspan(ridge_ai, x_max, color="#fef2f2", alpha=0.25, zorder=0)
 
     peak_str = _format_peak(peak_gops, meta)
-    roof_lbl = f"Hardware Roof ({meta['label']}: {peak_str}, DRAM: {peak_gbs:.0f} GB/s)"
-    ax.loglog(x_vals, roof_vals, color=roof_color, linestyle="-", linewidth=2.5, label=roof_lbl, zorder=3)
-    ax.axvline(ridge_ai, color="#6b7280", linestyle="--", linewidth=1.0, alpha=0.6, zorder=2)
+    ax.loglog(x_vals, roof_vals, color=roof_color, linestyle="-", linewidth=2.5, label="Hardware Roof", zorder=3)
+    ax.axvline(ridge_ai, color="#6b7280", linestyle="--", linewidth=1.0, alpha=0.55, zorder=2)
 
-    # Roof ceiling label
+    # Compute roofline label
     ax.text(
-        x_max * 0.88,
+        x_max * 0.90,
         peak_gops * 1.18,
-        f"Peak {meta['label']}: {peak_str}",
+        f"Compute Roofline ({peak_str})",
         ha="right",
         va="bottom",
         fontsize=9.2,
@@ -1563,72 +1573,11 @@ def plot_single_domain_roofline(
         zorder=4,
     )
 
-    # Ridge point label placed cleanly to the left of the ridge corner (never collides with Peak label on the right)
-    ax.text(
-        ridge_ai * 0.90,
-        peak_gops * 1.18,
-        f"Ridge: {ridge_ai:.2f} {meta['unit_short']}/B",
-        fontsize=8.5,
-        color="#4b5563",
-        va="bottom",
-        ha="right",
-        zorder=4,
-    )
-
-    # Dashed INT64 sub-roof on Algorithmic Integer Rooflines (64-bit integer ALU ops require
-    # multi-instruction emulation on 32-bit GPU integer datapaths, bounding throughput to <= 1/2 INT32).
-    if use_alg and domain == "int":
-        int64_peak = peak_gops * 0.5
-        int64_ridge = int64_peak / peak_gbs
-        int64_str = _format_peak(int64_peak, meta)
-        x_sub = np.logspace(math.log10(max(x_min, int64_ridge)), math.log10(x_max), 250)
-        ax.loglog(
-            x_sub,
-            np.full_like(x_sub, int64_peak),
-            color="#7c3aed",
-            linestyle="--",
-            linewidth=1.75,
-            label=f"INT64 Sub-Roof (≤ 1/2 INT32: {int64_str}, Ridge: {int64_ridge:.2f} IntOp/B)",
-            zorder=3,
-        )
-        ax.text(
-            x_max * 0.88,
-            int64_peak * 0.84,
-            f"INT64 Sub-Roof (≤ 1/2 INT32): {int64_str}",
-            ha="right",
-            va="top",
-            fontsize=8.4,
-            fontweight="bold",
-            color="#7c3aed",
-            zorder=4,
-        )
-
-    # Compute true visual angle of the slope-1 DRAM bandwidth line in display coordinates
-    lx_span = math.log10(x_max) - math.log10(x_min)
-    ly_span = math.log10(y_max) - math.log10(y_min)
-    axes_aspect = (fig_h * 0.80) / ((fig_w * (0.72 if external_legend else 0.86)))
-    slope_angle = math.degrees(math.atan2(axes_aspect / ly_span, 1.0 / lx_span))
-    slope_x = 10 ** (math.log10(x_min) + 0.14 * (math.log10(min(ridge_ai, x_max)) - math.log10(x_min)))
-    slope_y = peak_gbs * slope_x
-    if y_min * 1.5 < slope_y < peak_gops * 0.45:
-        ax.text(
-            slope_x,
-            slope_y * 1.25,
-            f"Peak DRAM BW: {peak_gbs:.0f} GB/s",
-            fontsize=9.0,
-            fontweight="bold",
-            color=roof_color,
-            rotation=slope_angle,
-            rotation_mode="anchor",
-            zorder=4,
-        )
-
     all_markers_xy: List[Tuple[float, float]] = []
     label_items: List[Tuple[float, float, str]] = []
     marker_shape = "D" if use_alg else "o"
-    launch_bound_pts: List[Tuple[float, float, KernelRooflinePoint]] = []
 
-    if color_by_category and len(cats_present) > 1:
+    if use_dwarf_colors:
         for cat in cats_present:
             c_pts = [p for p in points if p.category == cat]
             xs, ys = [], []
@@ -1639,11 +1588,7 @@ def plot_single_domain_roofline(
                     xs.append(px)
                     ys.append(py)
                     all_markers_xy.append((px, py))
-                    is_lb = (p.launch_overhead_ratio is not None and p.launch_overhead_ratio > 2.0)
-                    lbl = f"{p.name} [launch {p.launch_overhead_ratio:.1f}x]" if is_lb else p.name
-                    label_items.append((px, py, lbl))
-                    if is_lb:
-                        launch_bound_pts.append((px, py, p))
+                    label_items.append((px, py, p.name))
             if xs:
                 ax.scatter(
                     xs,
@@ -1654,87 +1599,44 @@ def plot_single_domain_roofline(
                     edgecolors="white",
                     linewidths=0.75,
                     zorder=6,
-                    label=f"{CATEGORY_TITLES.get(cat, cat)} ({len(xs)})",
+                    label=CATEGORY_TITLES.get(cat, cat),
                 )
     else:
-        mem_xs, mem_ys, cmp_xs, cmp_ys = [], [], [], []
+        xs, ys = [], []
         for p in points:
             px = p.alg_ai_op_per_byte if use_alg else p.ai_op_per_byte
             py = p.alg_gops if use_alg else p.perf_gops
             if not (px and py and px > 0 and py > 0):
                 continue
+            xs.append(px)
+            ys.append(py)
             all_markers_xy.append((px, py))
-            is_lb = (p.launch_overhead_ratio is not None and p.launch_overhead_ratio > 2.0)
-            lbl = f"{p.name} [launch {p.launch_overhead_ratio:.1f}x]" if is_lb else p.name
-            label_items.append((px, py, lbl))
-            if is_lb:
-                launch_bound_pts.append((px, py, p))
-            if px < ridge_ai:
-                mem_xs.append(px)
-                mem_ys.append(py)
-            else:
-                cmp_xs.append(px)
-                cmp_ys.append(py)
-        if mem_xs:
+            label_items.append((px, py, p.name))
+        if xs:
             ax.scatter(
-                mem_xs, mem_ys, s=74, marker=marker_shape, color="#2563eb",
-                edgecolors="white", linewidths=0.8, zorder=6,
-                label=f"Memory-bound ({len(mem_xs)})",
-            )
-        if cmp_xs:
-            ax.scatter(
-                cmp_xs, cmp_ys, s=74, marker=marker_shape, color="#dc2626",
-                edgecolors="white", linewidths=0.8, zorder=6,
-                label=f"Compute-bound ({len(cmp_xs)})",
+                xs,
+                ys,
+                s=72,
+                marker=marker_shape,
+                color="#1f77b4",
+                edgecolors="white",
+                linewidths=0.8,
+                zorder=6,
             )
 
-    # Highlight launch-overhead-bound kernels (>2x wall/GPU):
-    # - Empirical chart: dashed crimson halo ring around the GPU-only point.
-    # - Algorithmic wall-time chart: vertical dashed drop from GPU-only perf down to wall perf.
-    if launch_bound_pts:
-        if use_alg:
-            drop_drawn = False
-            for px, py, p in launch_bound_pts:
-                if p.wall_time_source != "ncu" and p.launch_overhead_ratio:
-                    py_gpu = min(py * p.launch_overhead_ratio, min(peak_gops, peak_gbs * px))
-                    ax.plot(
-                        [px, px], [py, py_gpu],
-                        color="#dc2626", linestyle="--", linewidth=1.35, alpha=0.85, zorder=5,
-                    )
-                    ax.scatter(
-                        [px], [py_gpu], s=66, marker="D",
-                        facecolors="none", edgecolors="#dc2626", linewidths=1.35, zorder=7,
-                        label="GPU-only perf (before launch drop)" if not drop_drawn else None,
-                    )
-                    drop_drawn = True
-        else:
-            ax.scatter(
-                [x for x, _, _ in launch_bound_pts],
-                [y for _, y, _ in launch_bound_pts],
-                s=210,
-                marker="o",
-                facecolors="none",
-                edgecolors="#dc2626",
-                linestyles="--",
-                linewidths=1.5,
-                zorder=7,
-                label=f"Launch-overhead-bound (>2x wall/GPU) ({len(launch_bound_pts)})",
-            )
-
-    if use_alg and omitted_notes:
-        note_txt = "Omitted (empirical-only / launch-bound):\n" + "\n".join(f"  - {n}" for n in omitted_notes)
-        ax.text(
-            0.015, 0.025, note_txt,
-            transform=ax.transAxes,
-            fontsize=7.8,
-            color="#374151",
-            va="bottom", ha="left",
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="#f9fafb", edgecolor="#d1d5db", alpha=0.92),
-            zorder=9,
-        )
-
-    lbl_font = 7.4 if len(label_items) > 20 else 8.2
-    _place_labels_non_overlapping(ax, label_items, all_markers_xy, x_min, x_max, y_min, y_max, fontsize=lbl_font)
+    lbl_font = 7.4 if len(label_items) > 20 else 8.4
+    _place_labels_non_overlapping(
+        ax,
+        label_items,
+        all_markers_xy,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        fontsize=lbl_font,
+        peak_gops=peak_gops,
+        peak_gbs=peak_gbs,
+    )
 
     ax.set_xlim(x_min, x_max)
     ax.set_ylim(y_min, y_max)
@@ -1744,14 +1646,45 @@ def plot_single_domain_roofline(
     ax.grid(True, which="major", linestyle="-", alpha=0.35)
     ax.grid(True, which="minor", linestyle=":", alpha=0.18)
 
-    if external_legend:
-        ax.legend(loc="upper left", bbox_to_anchor=(1.015, 1.0), frameon=True, fontsize=8.3, borderaxespad=0.0)
+    if use_dwarf_colors:
+        ax.legend(loc="upper left", bbox_to_anchor=(1.015, 1.0), frameon=True, fontsize=8.5, borderaxespad=0.0)
     else:
         ax.legend(loc="lower right", frameon=True, fontsize=8.5)
 
-    plt.tight_layout()
-    plt.savefig(f"{out_prefix}.png", dpi=220, bbox_inches="tight")
-    plt.savefig(f"{out_prefix}.pdf", bbox_inches="tight")
+    # Finalize layout BEFORE measuring screen-pixel angle of the DRAM roofline so the text is strictly parallel!
+    fig.tight_layout()
+    fig.canvas.draw()
+
+    vis_x0 = max(x_min, y_min / peak_gbs)
+    vis_x1 = min(ridge_ai, x_max)
+    if vis_x1 > vis_x0 * 1.3:
+        p0 = ax.transData.transform((vis_x0, peak_gbs * vis_x0))
+        p1 = ax.transData.transform((vis_x1, peak_gbs * vis_x1))
+        rad = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
+        slope_angle = math.degrees(rad)
+        # Anchor at 48% along the visible sloped segment, offset 6 pt perpendicular above the line
+        slope_x = 10 ** (math.log10(vis_x0) + 0.48 * (math.log10(vis_x1) - math.log10(vis_x0)))
+        slope_y = peak_gbs * slope_x
+        perp_pt = 6.0
+        dx_pt = -perp_pt * math.sin(rad)
+        dy_pt = perp_pt * math.cos(rad)
+        ax.annotate(
+            f"Memory Roofline ({peak_gbs:.0f} GB/s)",
+            xy=(slope_x, slope_y),
+            xytext=(dx_pt, dy_pt),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=9.0,
+            fontweight="bold",
+            color=roof_color,
+            rotation=slope_angle,
+            rotation_mode="anchor",
+            zorder=4,
+        )
+
+    fig.savefig(f"{out_prefix}.png", dpi=220, bbox_inches="tight")
+    fig.savefig(f"{out_prefix}.pdf", bbox_inches="tight")
     plt.close(fig)
     return True
 
@@ -1763,9 +1696,8 @@ def plot_launch_overhead(
     top_n: int = 25,
 ) -> bool:
     """
-    Plot a 100% stacked GPU-vs-Host wall-time breakdown for benchmarks with
-    non-trivial host/Python/launch overhead (`launch_overhead_ratio > threshold`),
-    annotated with exact device time, host overhead time, and wall/GPU multiplier.
+    Plot a 100% stacked GPU-active vs. Launch-overhead breakdown for benchmarks
+    with non-trivial launch overhead (`launch_overhead_ratio > threshold`).
     """
     ranked = [
         p for p in points
@@ -1777,59 +1709,49 @@ def plot_launch_overhead(
     ranked = ranked[:top_n]
     ranked.reverse()  # highest overhead at top
 
-    fig_h = max(3.2, 0.52 * len(ranked) + 1.8)
-    fig, ax = plt.subplots(figsize=(10.4, fig_h))
+    fig_h = max(2.8, 0.55 * len(ranked) + 1.9)
+    fig, ax = plt.subplots(figsize=(9.2, fig_h))
 
     names = [p.name for p in ranked]
     gpu_pcts: List[float] = []
-    host_pcts: List[float] = []
+    ovh_pcts: List[float] = []
     for p in ranked:
         r_val = max(1.0, p.launch_overhead_ratio or 1.0)
         g_pct = 100.0 / r_val
         gpu_pcts.append(g_pct)
-        host_pcts.append(max(0.0, 100.0 - g_pct))
+        ovh_pcts.append(max(0.0, 100.0 - g_pct))
 
     y_pos = np.arange(len(names))
-    bar_h = 0.56 if len(names) <= 3 else 0.68
-    ax.barh(y_pos, gpu_pcts, height=bar_h, color="#2563eb", edgecolor="white", linewidth=0.7, label="GPU Active Time (%)", zorder=3)
-    ax.barh(y_pos, host_pcts, left=gpu_pcts, height=bar_h, color="#dc2626", alpha=0.86, edgecolor="white", linewidth=0.7, label="Host / Launch Overhead (%)", zorder=3)
+    bar_h = 0.54 if len(names) <= 3 else 0.66
+    ax.barh(y_pos, gpu_pcts, height=bar_h, color="#2563eb", edgecolor="white", linewidth=0.7, label="GPU Active Time", zorder=3)
+    ax.barh(y_pos, ovh_pcts, left=gpu_pcts, height=bar_h, color="#dc2626", alpha=0.86, edgecolor="white", linewidth=0.7, label="Launch Overhead", zorder=3)
 
     ax.set_yticks(y_pos)
-    ax.set_yticklabels(names, fontsize=9.8)
-    ax.set_xlim(0, 148)
+    ax.set_yticklabels(names, fontsize=10.0)
+    ax.set_xlim(0, 100)
     ax.set_xticks([0, 20, 40, 60, 80, 100])
     ax.set_xticklabels(["0%", "20%", "40%", "60%", "80%", "100%"])
-    ax.axvline(100.0, color="#374151", linestyle=":", linewidth=0.9, zorder=2)
 
     for idx, p in enumerate(ranked):
-        r_val = p.launch_overhead_ratio or 1.0
+        r_val = max(1.0, p.launch_overhead_ratio or 1.0)
         wall_s = p.full_call_time_s or 0.0
         gpu_s = p.device_time_s_for_launch or (wall_s / r_val if r_val > 0 else 0.0)
-        host_s = max(0.0, wall_s - gpu_s)
+        ovh_s = max(0.0, wall_s - gpu_s)
         g_pct = gpu_pcts[idx]
-        h_pct = host_pcts[idx]
-        if g_pct >= 9.0:
-            ax.text(g_pct / 2.0, idx, f"{g_pct:.0f}%", va="center", ha="center", color="white", fontsize=8.4, fontweight="bold", zorder=4)
-        if h_pct >= 9.0:
-            ax.text(g_pct + h_pct / 2.0, idx, f"{h_pct:.0f}%", va="center", ha="center", color="white", fontsize=8.4, fontweight="bold", zorder=4)
-        ax.text(
-            102.0,
-            idx,
-            f"{r_val:.1f}x  |  GPU {_fmt_duration_s(gpu_s)} + Host {_fmt_duration_s(host_s)} = {_fmt_duration_s(wall_s)}",
-            va="center",
-            ha="left",
-            fontsize=8.4,
-            color="#111827",
-        )
+        h_pct = ovh_pcts[idx]
+        if g_pct >= 8.0:
+            ax.text(g_pct / 2.0, idx, _fmt_duration_s(gpu_s), va="center", ha="center", color="white", fontsize=8.8, fontweight="bold", zorder=4)
+        if h_pct >= 8.0:
+            ax.text(g_pct + h_pct / 2.0, idx, _fmt_duration_s(ovh_s), va="center", ha="center", color="white", fontsize=8.8, fontweight="bold", zorder=4)
 
     ax.set_xlabel("Share of End-to-End Wall Time (%)", fontsize=10.5)
-    ax.set_title("HPCAgent-Bench Triton Kernels — GPU Active vs. Host / Launch Overhead", fontsize=12.0, fontweight="bold")
+    ax.set_title("Triton Kernels - Launch Overhead", fontsize=12.0, fontweight="bold", pad=10)
     ax.grid(True, axis="x", linestyle="-", alpha=0.25)
-    ax.legend(loc="lower right", frameon=True, fontsize=8.5)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.32 if len(ranked) <= 2 else -0.22), ncol=2, frameon=False, fontsize=9.2)
 
-    plt.tight_layout()
-    plt.savefig(f"{out_prefix}.png", dpi=220, bbox_inches="tight")
-    plt.savefig(f"{out_prefix}.pdf", bbox_inches="tight")
+    fig.tight_layout()
+    fig.savefig(f"{out_prefix}.png", dpi=220, bbox_inches="tight")
+    fig.savefig(f"{out_prefix}.pdf", bbox_inches="tight")
     plt.close(fig)
     return True
 
@@ -1912,14 +1834,13 @@ def main() -> None:
         if args.view in ("both", "empirical") and dom in emp_domains:
             emp_pts = [p for p in points if point_domain(p) == dom]
             emp_prefix = f"{out_prefix}_emp_{dom}"
-            emp_sub = "Empirical Instruction Roofline" if dom == "int" else "Empirical Hardware Roofline"
             if plot_single_domain_roofline(
                 emp_pts,
                 domain=dom,
                 peak_gops=dom_peak,
                 peak_gbs=peak_gbs,
                 out_prefix=emp_prefix,
-                title=f"HPCAgent-Bench Triton ({dom_meta['label']}) — {emp_sub}",
+                title=f"Triton Kernels ({dom_meta['label']}) - Empirical Roofline",
                 plot_kind="empirical",
                 color_by_category=True,
             ):
@@ -1927,25 +1848,26 @@ def main() -> None:
 
         if args.theoretical and args.view in ("both", "algorithmic") and dom in alg_domains:
             alg_pts = [p for p in points if alg_point_domain(p) == dom]
-            omitted_dom = [
-                f"{p.name} ({p.launch_overhead_ratio:.1f}x launch: GPU {_fmt_duration_s(p.device_time_s_for_launch)} / wall {_fmt_duration_s(p.full_call_time_s)})"
-                if p.launch_overhead_ratio is not None
-                else p.name
+            ignored_dom = [
+                p.name
                 for p in points
                 if p.model_scope == "empirical_only" and point_domain(p) == dom
             ]
+            if ignored_dom:
+                print(
+                    f"[Algorithmic Roofline ({dom_meta['label']})] Ignored early-exit / empirical-only kernel(s): "
+                    + ", ".join(ignored_dom)
+                )
             alg_prefix = f"{out_prefix}_alg_{dom}"
-            alg_dom_lbl = "Integer" if dom == "int" else dom_meta["label"]
             if plot_single_domain_roofline(
                 alg_pts,
                 domain=dom,
                 peak_gops=dom_peak,
                 peak_gbs=peak_gbs,
                 out_prefix=alg_prefix,
-                title=f"HPCAgent-Bench Triton ({alg_dom_lbl}) — {alg_scope_title}",
+                title=f"Triton Kernels ({dom_meta['label']}) - Algorithmic Roofline",
                 plot_kind="algorithmic",
                 color_by_category=True,
-                omitted_notes=omitted_dom or None,
             ):
                 generated_plots.append(f"{alg_prefix}.png")
 
@@ -1966,14 +1888,13 @@ def main() -> None:
                 if args.view in ("both", "empirical") and dom in cat_emp_doms:
                     sub_emp_pts = [p for p in cat_pts if point_domain(p) == dom]
                     emp_cat_prefix = f"{out_prefix}_cat_{cat}_emp_{dom}"
-                    emp_sub = "Empirical Instruction Roofline" if dom == "int" else "Empirical Hardware Roofline"
                     if plot_single_domain_roofline(
                         sub_emp_pts,
                         domain=dom,
                         peak_gops=dom_peak,
                         peak_gbs=peak_gbs,
                         out_prefix=emp_cat_prefix,
-                        title=f"{cat_label} ({dom_meta['label']}) — {emp_sub}",
+                        title=f"{cat_label} ({dom_meta['label']}) - Empirical Roofline",
                         plot_kind="empirical",
                         color_by_category=False,
                     ):
@@ -1982,25 +1903,26 @@ def main() -> None:
 
                 if args.theoretical and args.view in ("both", "algorithmic") and dom in cat_alg_doms:
                     sub_alg_pts = [p for p in cat_pts if alg_point_domain(p) == dom]
-                    cat_omitted = [
-                        f"{p.name} ({p.launch_overhead_ratio:.1f}x launch: GPU {_fmt_duration_s(p.device_time_s_for_launch)} / wall {_fmt_duration_s(p.full_call_time_s)})"
-                        if p.launch_overhead_ratio is not None
-                        else p.name
+                    cat_ignored = [
+                        p.name
                         for p in cat_pts
                         if p.model_scope == "empirical_only" and point_domain(p) == dom
                     ]
+                    if cat_ignored:
+                        print(
+                            f"[Algorithmic Roofline ({cat_label}, {dom_meta['label']})] "
+                            f"Ignored early-exit / empirical-only kernel(s): " + ", ".join(cat_ignored)
+                        )
                     alg_cat_prefix = f"{out_prefix}_cat_{cat}_alg_{dom}"
-                    alg_dom_lbl = "Integer" if dom == "int" else dom_meta["label"]
                     if plot_single_domain_roofline(
                         sub_alg_pts,
                         domain=dom,
                         peak_gops=dom_peak,
                         peak_gbs=peak_gbs,
                         out_prefix=alg_cat_prefix,
-                        title=f"{cat_label} ({alg_dom_lbl}) — {alg_scope_title}",
+                        title=f"{cat_label} ({dom_meta['label']}) - Algorithmic Roofline",
                         plot_kind="algorithmic",
                         color_by_category=False,
-                        omitted_notes=cat_omitted or None,
                     ):
                         generated_plots.append(f"{alg_cat_prefix}.png")
                         cat_chart_count += 1

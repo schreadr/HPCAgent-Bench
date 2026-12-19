@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Strongest-possible CUDA Toolkit library references (cuBLAS, cuBLASLt, cuSOLVER, cuSPARSE, CUB)
-// + native CUDA C++ (Blackwell DPX warp-shuffle wavefront, GraphAIBench triangle_bs_warp_edge,
+// + native CUDA C++ (64x64 __shared__ + Blackwell DPX wavefront, GraphAIBench triangle_bs_warp_edge,
 // cooperative dense push/pull BFS, CUB frontier dense Bellman-Ford).
 //
 // Compiled automatically by lib_references/cuda_binding.py with:
@@ -314,6 +314,13 @@ int build_lt_descriptors(bool row_order,
 
 // ============================================================================
 // 4 & 5. SMITH_WATERMAN & NEEDLEMAN_WUNSCH (64x64 __shared__ + Blackwell DPX)
+// Algorithm sources:
+//   - 2D __shared__ full-table anti-diagonal wavefront: Che et al., "Rodinia:
+//     A Benchmark Suite for Heterogeneous Computing" (IISWC '09, `nw` CUDA).
+//   - Persistent atomic-ticket tile scheduling: Gupta et al., "A Study of
+//     Persistent Threads Style GPU Programming" (InPar '12).
+//   - Hardware 3-way max (`__vimax3_s32`): NVIDIA Blackwell/Hopper DPX Math API
+//     (also used in Schmidt et al., "CUDASW++ 4.0", BMC Bioinformatics 2024).
 // ============================================================================
 
 __device__ __forceinline__ int dpx_max3(int a, int b, int c) {
@@ -548,6 +555,12 @@ int run_pagerank_impl(const T* trans,
 
 // ============================================================================
 // 7. BELLMAN_FORD (CUDA C++ + NVIDIA CUB Frontier Dense Row-Min)
+// Algorithm sources:
+//   - Active-vertex frontier compaction to skip inactive relaxations: adapted
+//     from Busato & Bombieri, "An Efficient Implementation of the Bellman-Ford
+//     Algorithm for Kepler GPU Architectures" (IEEE TPDS 2016) onto dense N x N
+//     adjacency matrices.
+//   - Stream compaction: NVIDIA CCCL / CUB (`cub::DeviceSelect::Flagged`).
 // ============================================================================
 
 template <typename T>
@@ -666,6 +679,12 @@ int run_bellman_ford_impl(const T* graph, T* dist, int N, cudaStream_t stream) {
 
 // ============================================================================
 // 8. BFS (Single-Launch Cooperative Direction-Optimizing Push/Pull Dense BFS)
+// Algorithm sources:
+//   - Direction-optimizing push/pull BFS with bottom-up early exit: adapted
+//     from Beamer, Asanovic & Patterson, "Direction-Optimizing Breadth-First
+//     Search" (SC '12) onto dense N x N adjacency matrices (`__any_sync` exit).
+//   - Single-launch grid-wide synchronization: NVIDIA CUDA Cooperative Groups
+//     (`cudaLaunchCooperativeKernel` + `cooperative_groups::this_grid().sync()`).
 // ============================================================================
 
 __global__ void bfs_coop_push_pull_kernel(const int64_t* __restrict__ graph,
@@ -762,7 +781,13 @@ ScratchBuf g_bfs_fb;
 ScratchBuf g_bfs_counts;
 
 // ============================================================================
-// 9. TRIANGLE_COUNT (Upstream GraphAIBench CUDA: triangle_bs_warp_edge)
+// 9. TRIANGLE_COUNT (Ported GraphAIBench CUDA: triangle_bs_warp_edge)
+// Algorithm sources:
+//   - Per-warp 32-sample __shared__ cache + 2-phase binary search + warp shuffle
+//     reduction: ported from MIT GraphAIBench (`bs_warp_edge.cuh`), plus
+//     disjoint sorted-interval early skip and direct BS fast path for len <= 32.
+//   - Core edge-parallel warp binary-search intersection: Hu, Liu & Huang,
+//     "TriCore: Parallel Triangle Counting on GPUs" (SC '18).
 // ============================================================================
 
 __global__ void triangle_bs_warp_edge_kernel(const int64_t* __restrict__ colidx,
