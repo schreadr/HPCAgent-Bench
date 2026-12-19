@@ -1,6 +1,6 @@
 # GPU library-reference comparison set (lib_references/lib_compare_eval.sh).
 # khaled-dev-2 kernel set minus nqueens (XL N=19 Triton autotune ~3 h; a bitmask
-# DFS has no library-call analogue -- see benchmark_comparisons/PLAN.md Q1).
+# DFS has no library-call analogue).
 #
 # Usage: ./lib_references/lib_compare_eval.sh --file my_kernels_lib.txt -p XL -d fp32-if-allowed
 
