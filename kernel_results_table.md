@@ -10,8 +10,6 @@
 - **Explanation Roofline Gap**: Why the kernel sits where it does relative to the Empirical and Algorithmic rooflines (hardware saturation, irreducible padding, barrier/dependence latency, instruction expansion, or pure-Triton limitations).
 - **Explanation Library Gap**: Why Triton is slower or faster than the reference library/CUDA baseline (e.g., missing `__shared__` memory control, warp shuffles/ballot, DPX intrinsics, vs. Triton JIT specialization beating fixed precompiled tiles).
 
-> **Evaluation snapshot:** All timings, speedups, and roofline figures reflect the current state from [`results/full_eval_XL_fp32-if-allowed_20261215_160542`](results/full_eval_XL_fp32-if-allowed_20261215_160542/manifest.txt) (NVIDIA GeForce RTX 5060 Ti, preset `XL`, precision `fp32-if-allowed`, `repeat=10`; all 12 Triton and 12 library implementations validated). Full iteration history and discarded experiments are logged in [`my_optimizations.md`](my_optimizations.md).
-
 | Kernel | Category | Datatype | Algorithm Difference (NumPy/Numba → Triton) | Paper | Lib Implementation | Bound (Computation / Memory / Overhead) | Explanation Roofline Gap | Explanation Library Gap |
 | :--- | :--- | :---: | :--- | :--- | :--- | :---: | :--- | :--- |
 bitonic_sort | Combinational Logic | Int |  - | https://doi.org/10.1007/978-3-642-14390-8_42 | https://nvidia.github.io/cccl/unstable/cub/api/structcub_1_1DeviceRadixSort.html | Memory | We count compulsory misses only, but we pass over a large array (that doesn't fit all into the cache) multiple times, so there are more cache misses. | Different algorithm
