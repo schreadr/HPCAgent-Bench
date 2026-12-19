@@ -55,7 +55,8 @@ OPTIONS:
   -r REPS               Number of repetitions for timing each kernel
                         Default: 1
   
-  -p PRESET             Size preset: S (small), M (medium), L (large), XL (extra large)
+  -p PRESET             Size preset: S (small), M (medium), L (large), XL (extra large),
+                        or XL-if-possible (try XL; on timeout, fall back to L)
                         Default: XL
   
   -d DATATYPE           Datatype passed to run-framework -d. One of: float32, float64,
@@ -138,8 +139,8 @@ else
 fi
 
 # Validate preset
-if [[ ! "$PRESET" =~ ^(S|M|L|XL)$ ]]; then
-    echo "Error: Invalid preset '$PRESET'. Must be one of: S, M, L, XL" >&2
+if [[ ! "$PRESET" =~ ^(S|M|L|XL|XL-if-possible)$ ]]; then
+    echo "Error: Invalid preset '$PRESET'. Must be one of: S, M, L, XL, XL-if-possible" >&2
     exit 1
 fi
 
@@ -242,6 +243,41 @@ echo
 total=${#KERNELS[@]}
 count=0
 failed=()
+fallback_l=()
+
+# Check whether a run timed out (either killed by outer `timeout` or caught inside Test.run).
+did_timeout() {
+    local rc="$1"
+    local log_file="$2"
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        return 0
+    fi
+    if [ -f "$log_file" ] && grep -qE 'Implementation ".*" timed out\.|timed out after' "$log_file"; then
+        return 0
+    fi
+    return 1
+}
+
+# Remove an untimed/failed XL row before falling back to L so the DB stays clean.
+prune_failed_xl_row() {
+    local db="$1"
+    local col="$2"
+    local kern="$3"
+    python - "$db" "$col" "$kern" <<'PY'
+import os, sqlite3, sys
+db, col, kern = sys.argv[1], sys.argv[2], sys.argv[3]
+if os.path.isfile(db):
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            'DELETE FROM canon WHERE "column" = ? AND kernel = ? AND preset = ? AND (median_ms IS NULL OR status != ?)',
+            (col, kern, "XL", "ok"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+PY
+}
 
 for kernel in "${KERNELS[@]}"; do
     # Check if this kernel needs a specific datatype
@@ -250,18 +286,54 @@ for kernel in "${KERNELS[@]}"; do
 
     count=$((count + 1))
     log="$LOG_DIR/${kernel}_${FRAMEWORK}.log"
-    echo "[$count/$total] $FRAMEWORK / $kernel (preset $PRESET, timeout ${TIMEOUT}s)"
+    run_preset="$PRESET"
+    if [ "$PRESET" = "XL-if-possible" ]; then
+        run_preset="XL"
+    fi
+    echo "[$count/$total] $FRAMEWORK / $kernel (preset $run_preset, timeout ${TIMEOUT}s)"
 
     # Run the benchmark with preset-specific database.
     # -t only interrupts the first execution, and not while the main thread is inside a compiled numba
     # function. `timeout` is the hard limit on the whole kernel run (SIGTERM at HARD_TIMEOUT, SIGKILL 30 s later).
     rc=0
     timeout -k 30 "$HARD_TIMEOUT" hpcagent-bench run-framework \
-            -f "$FRAMEWORK" -b "$kernel" -p "$PRESET" -r "$REPS" -t "$TIMEOUT" \
+            -f "$FRAMEWORK" -b "$kernel" -p "$run_preset" -r "$REPS" -t "$TIMEOUT" \
             --canon-db "$CANON_DB" \
             -d "$dtype" \
             >"$log" 2>&1 || rc=$?
-    if [ "$rc" -ne 0 ]; then
+
+    if [ "$PRESET" = "XL-if-possible" ] && did_timeout "$rc" "$log"; then
+        echo "    TIMED OUT at XL (rc=$rc) -> falling back to preset L"
+        {
+            echo ""
+            echo "=================================================================="
+            echo "XL timed out (rc=$rc, limit=${HARD_TIMEOUT}s); retrying at preset L"
+            echo "=================================================================="
+        } >>"$log"
+        prune_failed_xl_row "$CANON_DB" "$FRAMEWORK" "$kernel"
+
+        rc=0
+        log_l="${log}.L.tmp"
+        timeout -k 30 "$HARD_TIMEOUT" hpcagent-bench run-framework \
+                -f "$FRAMEWORK" -b "$kernel" -p "L" -r "$REPS" -t "$TIMEOUT" \
+                --canon-db "$CANON_DB" \
+                -d "$dtype" \
+                >"$log_l" 2>&1 || rc=$?
+        cat "$log_l" >>"$log"
+
+        if [ "$rc" -ne 0 ] || did_timeout "$rc" "$log_l"; then
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] || did_timeout "$rc" "$log_l"; then
+                echo "    TIMED OUT at L after ${HARD_TIMEOUT}s (see $log)"
+                echo "TIMED OUT by numba_eval.sh: exceeded the ${HARD_TIMEOUT}s limit at L" >>"$log"
+            else
+                echo "    FAILED at L (see $log)"
+            fi
+            failed+=("$FRAMEWORK/$kernel (XL timeout, L failed)")
+        else
+            fallback_l+=("$FRAMEWORK/$kernel")
+        fi
+        rm -f "$log_l"
+    elif [ "$rc" -ne 0 ]; then
         if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
             echo "    KILLED after ${HARD_TIMEOUT}s hard limit (see $log)"
             echo "KILLED by numba_eval.sh: exceeded the ${HARD_TIMEOUT}s hard limit" >>"$log"
@@ -278,6 +350,10 @@ echo "Evaluation Complete"
 echo "=========================================="
 echo "Total runs:    $total"
 echo "Successful:    $((total - ${#failed[@]}))"
+if [ "${#fallback_l[@]}" -gt 0 ]; then
+    echo "Fallback to L: ${#fallback_l[@]}"
+    printf '  • %s\n' "${fallback_l[@]}"
+fi
 echo "Failed:        ${#failed[@]}"
 echo "Database:      $CANON_DB"
 
