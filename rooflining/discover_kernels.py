@@ -161,18 +161,60 @@ def _xsbench_stats(bdata: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _cp2k_moment_flops(lp: int, counts: Any) -> int:
+    """FLOPs, every value formed once, of the moments z + y + x <= lp of a cube with counts[k][j] points in row j of
+    plane k (points, rows and planes in order of distance, at steps 0, 1, -1, 2, -2)."""
+    ops = set()
+
+    def op(*expr):
+        ops.add(expr)
+        return hash(expr)
+
+    def add(a, b, sign="+"):
+        if a is None or b is None:
+            return a if b is None else (b if sign == "+" else ("neg", b))
+        return op(sign, a, b)
+
+    def times(a, factor):  # the nearest offset's x and y factor is 1
+        return a if a is None or factor is None else op("*", a, factor)
+
+    def moment(v, m):  # v: up to five values, None where there is no point
+        v = list(v) + [None] * (5 - len(v))
+        sign = "-" if m % 2 else "+"
+        far = add(v[3], v[4], sign)
+        total = add(add(v[1], v[2], sign), far if m == 0 else times(far, ("two^", m)))
+        return add(total, v[0]) if m == 0 else total
+
+    planes = []
+    for k, row_counts in enumerate(counts):
+        rows = []
+        for j, n in enumerate(row_counts):
+            points = [times(("w", k, j, i), ("ux", i) if i else None) for i in range(n)]
+            rows.append([times(moment(points, x), ("uy", j) if j else None) for x in range(lp + 1)])
+        planes.append({(y, x): times(moment([r[x] for r in rows], y), ("uz", k))
+                       for y in range(lp + 1) for x in range(lp + 1 - y)})  # fmt: skip
+    for y in range(lp + 1):
+        for x in range(lp + 1 - y):
+            for z in range(lp + 1 - y - x):
+                moment([p[y, x] for p in planes], z)
+    return len(ops)
+
+
 def _cp2k_stats(bdata: Dict[str, Any]) -> Dict[str, Any]:
     """Minimum algorithmic FLOPs of the CP2K grid integration, summed over tasks (every value formed once).
 
-    Per task, with lp = la_max + lb_max, n the grid offsets per axis that can lie within the radius, and P points,
-    R (z, y) rows and Z planes of the cube that really hold a point inside the sphere and the local grid:
-      - 1D tables pol[l] = exp(-zetp d^2) d^l: (2 displacement + 3 exponential + lp powers) per axis offset
-      - sphere test dx^2 <= r^2 - (dy^2 + dz^2): 1 square per axis offset, 2 per (z, y) row; compares are not FLOPs
-      - moments with z + y + x <= lp, contracted x, then y, then z:
-          2 * (P (lp + 1) + R (lp + 1)(lp + 2)/2 + Z (lp + 1)(lp + 2)(lp + 3)/6)
-      - per active (a, b) Cartesian pair with (X, Y, Z) = l_a + l_b + 1: the alpha-weighted moment sum, the cheaper
-        of nested 2 (XYZ + YZ + Z) and flat 3 XYZ, + 2 (prefactor, +=)
-      - ~40 task-setup FLOPs (zetp, f, |rab|^2, prefactor exp, product centre, centre via dh_inv)
+    Per task, with lp = la_max + lb_max, n the grid offsets per axis that can lie within the radius, and only the
+    points that really lie in the sphere and the local grid:
+      - Gaussian factors by recurrence over the equally spaced offsets, 1 at the nearest one: 3 for the first ratio
+        (argument, exp, spacing factor), 1 for its inverse side, 2 per further offset; spacing factors 4 per distinct
+        spacing; one exp for all constant factors (7), folded into the z factors
+      - sphere test: squared displacements 2 per offset, then 1 per z offset and 1 per (z, y) row
+      - moments with z + y + x <= lp in steps from the nearest offset (0, 1, -1, 2, -2, whose powers are signs and
+        powers of two), contracted x, then y, then z, every value formed once (_cp2k_moment_flops), scaled to lengths
+      - pairs, the cheaper of: shifting the moments to centre A and the horizontal recurrence
+        (a|b + 1_i) = (a + 1_i|b) - (B - A)_i (a|b); alpha-weighted x, y, z sums shared by the pairs that need them.
+        1 per pair for the +=
+      - 31 task-setup FLOPs (zetp, f, r^2, |rab|^2 and its factor, product centre, centre via dh_inv)
     exp/div/sqrt count 1 each (repo convention)."""
     import numpy as np
 
@@ -190,7 +232,10 @@ def _cp2k_stats(bdata: Dict[str, Any]) -> Dict[str, Any]:
     centre = ra[:num_tasks] + (zetb / (zeta + zetb))[:, None] * rab[:num_tasks]
     first = np.floor(centre @ dh_inv).astype(np.int64)
 
-    offsets, points, rows, planes, yz_rows = (np.zeros(num_tasks) for _ in range(5))
+    lp = la_max + lb_max
+    offsets, z_offsets, points, yz_rows = (np.zeros(num_tasks) for _ in range(4))
+    further, inverse, contract = np.zeros(num_tasks), np.zeros(num_tasks), np.zeros(num_tasks)
+    moment_flops: Dict[Any, int] = {}
     for lo in range(0, num_tasks, 1 << 16):
         part = slice(lo, lo + (1 << 16))
         r = radius[part]
@@ -208,31 +253,72 @@ def _cp2k_stats(bdata: Dict[str, Any]) -> Dict[str, Any]:
         dist = d2[2][:, :, None, None] + d2[1][:, None, :, None] + d2[0][:, None, None, :]
         keep = ok[2][:, :, None, None] & ok[1][:, None, :, None] & ok[0][:, None, None, :]
         keep &= dist <= (r * r)[:, None, None, None]
-        offsets[part], yz_rows[part] = reach[0] + reach[1] + reach[2], reach[1] * reach[2]
+        offsets[part], z_offsets[part] = reach[0] + reach[1] + reach[2], reach[2]
+        yz_rows[part] = reach[1] * reach[2]
         points[part] = keep.sum(axis=(1, 2, 3))
-        rows[part], planes[part] = keep.any(axis=3).sum(axis=(1, 2)), keep.any(axis=(2, 3)).sum(axis=1)
+        for n in reach:
+            further[part] += np.maximum(n - 3, 0)
+            inverse[part] += n >= 3
+        # Points per row, rows and planes ordered by distance: the pattern that fixes the contraction's cost.
+        counts = keep.sum(axis=3)
+        counts = np.take_along_axis(counts, np.argsort(d2[2], axis=1, kind="stable")[:, :, None], axis=1)
+        counts = np.take_along_axis(counts, np.argsort(d2[1], axis=1, kind="stable")[:, None, :], axis=2)
+        table = np.concatenate((lp[part, None], counts.reshape(len(r), -1)), axis=1).astype(np.int8)
+        packed = np.ascontiguousarray(table).view(np.dtype((np.void, table.shape[1]))).reshape(-1)
+        _, one, inv = np.unique(packed, return_index=True, return_inverse=True)
+        cost = np.zeros(len(one))
+        for u, t in enumerate(one):
+            pattern = (int(lp[lo + t]), tuple(map(tuple, counts[t].tolist())))
+            if pattern not in moment_flops:
+                moment_flops[pattern] = _cp2k_moment_flops(*pattern)
+            cost[u] = moment_flops[pattern]
+        contract[part] = cost[np.asarray(inv).reshape(-1)]
 
-    lp = (la_max + lb_max).astype(np.float64)
-    tables = offsets * (5.0 + lp)
-    sphere = offsets + 2.0 * yz_rows
-    contract = 2.0 * (points + rows * (lp + 2) / 2 + planes * (lp + 2) * (lp + 3) / 6) * (lp + 1)
+    tables = 3 * 3.0 + inverse + 2 * further + 7 + z_offsets
+    sphere = 2 * offsets + z_offsets + yz_rows
+    setup = 31.0 + 4.0 * len({float(dh[d, d]) for d in range(3)})
 
     def cosets(lmin: int, lmax: int):
         return [(x, y, t - x - y) for t in range(lmin, lmax + 1) for x in range(t + 1) for y in range(t - x + 1)]
 
-    def pair_cost(a, b) -> float:
-        x, y, z = (a[d] + b[d] + 1 for d in range(3))
-        return min(2.0 * (x * y * z + y * z + z), 3.0 * x * y * z) + 2.0
+    def alpha_stage(pairs) -> int:
+        x_sums, y_sums, ops = set(), set(), 0
+        for a, b in pairs:
+            lz = a[2] + b[2]
+            ops += 2 * lz + 1
+            for z in range(lz + 1):
+                y_sums.add((a[0], b[0], a[1], b[1], z))
+                x_sums.update((a[0], b[0], y, z) for y in range(a[1] + b[1] + 1))
+        return ops + sum(2 * (k[0] + k[1]) for k in x_sums) + sum(2 * (k[2] + k[3]) for k in y_sums)
+
+    def recurrence_stage(pairs, top: int) -> int:
+        formed = set()
+
+        def need(a, b):
+            if sum(b) and (a, b) not in formed:
+                formed.add((a, b))
+                i = next(i for i in range(3) if b[i])
+                lower = tuple(v - (d == i) for d, v in enumerate(b))
+                need(tuple(v + (d == i) for d, v in enumerate(a)), lower)
+                need(a, lower)
+
+        for a, b in pairs:
+            need(a, b)
+        shift = 3 * sum((top - m + 1) * m * (m + 1) // 2 for m in range(1, top + 1))
+        return 3 * (top > 0) + 2 * shift + 2 * len(formed) + len(pairs)
+
+    def pair_stage(pairs, top: int) -> int:
+        scale = (top + 1) * (top + 2) * (top + 3) // 6 - 1
+        return scale + min(alpha_stage(pairs), recurrence_stage(pairs, top))
 
     uniq, inv = np.unique(np.stack([la_min, la_max, lb_min, lb_max], axis=1), axis=0, return_inverse=True)
     pair_flops, pair_count = np.zeros(len(uniq)), np.zeros(len(uniq))
     for u, (a0, a1, b0, b1) in enumerate(uniq):
-        ca, cb = cosets(int(a0), int(a1)), cosets(int(b0), int(b1))
-        pair_count[u] = len(ca) * len(cb)
-        pair_flops[u] = sum(pair_cost(a, b) for a in ca for b in cb)
+        pairs = [(a, b) for a in cosets(int(a0), int(a1)) for b in cosets(int(b0), int(b1))]
+        pair_count[u], pair_flops[u] = len(pairs), pair_stage(pairs, int(a1 + b1))
     inv = np.asarray(inv).reshape(-1)
     return {
-        "cp2k_flops_total": float(np.sum(tables + sphere + contract + 40.0) + np.sum(pair_flops[inv])),
+        "cp2k_flops_total": float(np.sum(tables + sphere + contract + setup) + np.sum(pair_flops[inv])),
         "cp2k_active_pairs": int(np.sum(pair_count[inv])),
         "cp2k_cube_points": int(np.sum(points)),
     }
@@ -264,6 +350,11 @@ def _collect_output_stats(bdata: Dict[str, Any], plan: Any) -> Dict[str, Any]:
             act = arr.astype(np.int64) - (np.asarray(init).astype(np.int64) if isinstance(init, np.ndarray) else 0)
             stats["nfa_activations"] = int(act.sum())
             stats["nfa_edge_traversals"] = int((act * deg).sum())
+            # All-input starts are enabled before every symbol, start-of-data starts before the first symbol and after
+            # each record end (an end on the last symbol enables nothing that is still read).
+            stream, sod = np.asarray(bdata["stream"]), np.asarray(bdata["start_sod"])
+            after_end = 1 + int(np.count_nonzero(stream[:-1] == 10))
+            stats["nfa_start_tests"] = int(np.sum(sod == 0)) * stream.size + int(np.sum(sod != 0)) * after_end
     return stats
 
 

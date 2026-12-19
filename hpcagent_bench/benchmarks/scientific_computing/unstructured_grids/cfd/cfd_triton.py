@@ -51,12 +51,9 @@ def _pack(density, momentum, energy, state, gamma: tl.float64, N, BLOCK: tl.cons
     m = i < N
     r, x, y, z, e, p = _cell(density, momentum, energy, tl.cast(gamma, density.dtype.element_ty), i, m)
     row = state + 8 * i.to(tl.int64)
-    tl.store(row, r, mask=m)
-    tl.store(row + 1, x, mask=m)
-    tl.store(row + 2, y, mask=m)
-    tl.store(row + 3, z, mask=m)
-    tl.store(row + 4, e, mask=m)
-    tl.store(row + 5, p, mask=m)
+    # Whole 32-byte sectors (p three times): a partly written one would be read back from memory first.
+    v = tl.join(tl.join(tl.join(r, e), tl.join(y, p)), tl.join(tl.join(x, p), tl.join(z, p)))
+    tl.store(row[:, None] + tl.arange(0, 8)[None, :], tl.reshape(v, (BLOCK, 8)), mask=m[:, None])
 
 
 @triton.jit

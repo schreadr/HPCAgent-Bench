@@ -1,4 +1,4 @@
-"""Library reference for xsbench: official-XSBench-style CUDA lookup + CUB radix sort by material.
+"""Library reference for xsbench: official-XSBench-style CUDA lookup + CUB radix sort by material and energy.
 
 All work, the sort included, runs inside the timed hook (no untimed preparation hook needed).
 """

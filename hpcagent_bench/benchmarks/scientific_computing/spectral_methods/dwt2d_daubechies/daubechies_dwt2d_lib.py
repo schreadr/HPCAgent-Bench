@@ -11,7 +11,7 @@ from lib_references.cuda_binding import check_rc, get_cuda_lib
 
 LIB_META = {
     "library": "CUDA C++",
-    "api": "one fused row + column db2 pass per level",
+    "api": "fused row + column db2 passes, two levels per pass where the sizes allow it",
     "fairness": "caveat",
     "caveat": (
         "The CUDA Toolkit has no discrete wavelet transform (nvJPEG2000 offers only the 5/3 and 9/7 "

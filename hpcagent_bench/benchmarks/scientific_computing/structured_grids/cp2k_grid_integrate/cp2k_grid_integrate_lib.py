@@ -1,4 +1,4 @@
-"""Library reference for cp2k_grid_integrate: native CUDA C++ in the style of CP2K's GPU grid backend.
+"""Library reference for cp2k_grid_integrate: native CUDA C++, one thread per task.
 
 All work runs inside the timed hook (no untimed preparation hook needed).
 """
@@ -10,13 +10,14 @@ import torch
 from lib_references.cuda_binding import check_rc, get_cuda_lib
 
 LIB_META = {
-    "library": "CUDA C++",
-    "api": "CP2K grid_integrate steps (cube -> cxyz -> cab), one thread per task",
+    "library": "CUDA C++ + CUB",
+    "api": "cub::DeviceRadixSort by angular class + one kernel per class, one thread per task",
     "fairness": "caveat",
     "caveat": (
         "CP2K's own CUDA backend ships only inside CP2K and integrates large cubes with one block per task; "
-        "these cubes have at most 5^3 points, so one thread handles one task. Unlike the Triton kernel it "
-        "does not group the tasks by angular class."
+        "these cubes have at most 5^3 points, so one thread handles one task. Same algorithm as "
+        "the Triton kernel (moments in steps from the nearest grid point, pairs by a horizontal recurrence), so "
+        "it measures the hand-written CUDA ceiling."
     ),
     "upstream_alt": "CP2K grid library (GRID_BACKEND_GPU)",
 }

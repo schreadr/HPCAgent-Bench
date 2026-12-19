@@ -1,4 +1,4 @@
-"""Library reference for kmeans: NVIDIA cuBLAS GEMM for the distances, CUDA argmin and sums.
+"""Library reference for kmeans: native CUDA C++ Lloyd iterations, one fused pass over the points each.
 
 All work runs inside the timed hook (no untimed preparation hook needed).
 """
@@ -10,12 +10,13 @@ import torch
 from lib_references.cuda_binding import check_rc, get_cuda_lib
 
 LIB_META = {
-    "library": "NVIDIA cuBLAS + CUDA",
-    "api": "cublas{S,D}gemm per point batch",
+    "library": "CUDA C++",
+    "api": "distances, argmin and centroid sums fused in one kernel per iteration",
     "fairness": "caveat",
     "caveat": (
-        "Lloyd iterations with fixed initial centroids, as in the benchmark. cuBLAS forms the points x "
-        "centroids products; the argmin and the centroid sums are small CUDA kernels."
+        "Lloyd iterations with fixed initial centroids, as in the benchmark. Same algorithm as the Triton "
+        "kernel, so it measures the hand-written CUDA ceiling. A cuBLAS GEMM per batch of points with separate "
+        "argmin and sum kernels was about 30% slower at XL, as it reads the points three times."
     ),
     "upstream_alt": "RAPIDS cuML KMeans (cuVS)",
 }

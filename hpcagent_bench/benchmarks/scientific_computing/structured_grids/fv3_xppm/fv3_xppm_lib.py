@@ -1,4 +1,4 @@
-"""Library reference for fv3_xppm: native CUDA C++ fused PPM sweep.
+"""Library reference for fv3_xppm: native CUDA C++ fused PPM sweep, two steps per launch.
 
 All work runs inside the timed hook (no untimed preparation hook needed).
 """
@@ -11,7 +11,7 @@ from lib_references.cuda_binding import check_rc, get_cuda_lib
 
 LIB_META = {
     "library": "CUDA C++",
-    "api": "one fused interface + flux + update sweep per step",
+    "api": "fused interface + flux + update sweep, two steps per launch",
     "fairness": "caveat",
     "caveat": (
         "No CUDA Toolkit library provides a PPM advection operator. Like the Triton kernel, float32 data "

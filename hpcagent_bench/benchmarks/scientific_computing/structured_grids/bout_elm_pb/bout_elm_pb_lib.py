@@ -1,4 +1,4 @@
-"""Library reference for bout_elm_pb: native CUDA C++ fused right-hand side and Euler update.
+"""Library reference for bout_elm_pb: native CUDA C++, constant terms formed once, then nine Euler steps per pass.
 
 All work runs inside the timed hook (no untimed preparation hook needed).
 """
@@ -13,7 +13,7 @@ from lib_references.cuda_binding import check_rc, get_cuda_lib
 
 LIB_META = {
     "library": "CUDA C++",
-    "api": "one fused RHS + update kernel per step",
+    "api": "constant terms once, then one kernel per nine steps sliding over each y-plane",
     "fairness": "caveat",
     "caveat": (
         "No CUDA Toolkit library evaluates the BOUT++ ELM-pb operators. Native CUDA C++ with the same "

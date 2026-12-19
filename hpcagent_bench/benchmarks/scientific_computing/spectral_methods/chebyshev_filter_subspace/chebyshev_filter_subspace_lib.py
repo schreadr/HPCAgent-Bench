@@ -11,7 +11,7 @@ from lib_references.cuda_binding import check_rc, get_cuda_lib
 
 LIB_META = {
     "library": "CUDA C++",
-    "api": "fused Hamiltonian stencil + Chebyshev recurrence, one launch per degree",
+    "api": "fused Hamiltonian stencil + Chebyshev recurrence, all degrees of a vector at a time inside L2",
     "fairness": "caveat",
     "caveat": (
         "No CUDA Toolkit library applies a matrix-free stencil to a block of vectors (cuSPARSE SpMM "

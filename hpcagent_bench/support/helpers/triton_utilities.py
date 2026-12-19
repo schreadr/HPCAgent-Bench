@@ -4,6 +4,8 @@
 """Generic Triton matrix-multiplication kernels: float32 is from the official tutorial, float64 is
 adapted from it (slower -- no tl.dot support). Neither kernel is specifically tuned."""
 
+import contextlib
+import ctypes
 import itertools
 import operator
 from collections.abc import Callable, Iterator
@@ -849,8 +851,9 @@ def matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 FSM_EMIT_STATE = 0  # count bin ``next_state - offset`` when it lies in ``[0, nvalid)``
 FSM_EMIT_TABLE = 1  # count bin ``emit[state, symbol]`` when it is ``>= 0`` (a Mealy output)
 FSM_EMIT_WEIGHT = 2  # add ``emit[next_state]`` to ``out[0]``
-_FSM_SPEC_CHUNK = 1 << 14  # longest speculative chunk
-_FSM_SPEC_LANES = 1 << 15  # chunk count below which chunks are shortened
+_FSM_SPEC_CHUNK = 5 << 13  # longest speculative chunk (a multiple of 32 after every halving)
+_FSM_SPEC_CHUNK_HIST = 1 << 15  # the same when every state visit goes into a histogram
+_FSM_SPEC_LANES = 1 << 12  # chunk count below which chunks are shortened
 _FSM_SPEC_WARM = 256  # symbols run before a chunk to guess its entry state
 _FSM_SPEC_ROUNDS = 12  # repair rounds before giving up on synchronisation
 _FSM_REV32 = tl.constexpr(tuple(int(f"{i:05b}"[::-1], 2) for i in range(32)))  # 5-bit reversal
@@ -1360,6 +1363,26 @@ def _fsm_repair(
         tl.atomic_add(out + bins, (plus - minus).to(tl.int64), mask=bins < NVALID)
 
 
+@contextlib.contextmanager
+def _prefer_l1(enable: bool) -> Iterator[None]:
+    """Kernels loaded inside this context ask the driver to give shared memory at most 40% of the memory it splits with
+    L1, so that a large transition table stays in L1. This is the split the driver picks by itself in a plain run; under
+    a profiler it gives shared memory 80%, and the profile then shows a slower kernel than the timed one. Only a hint:
+    results do not depend on it."""
+
+    def hint(module, function, *_) -> None:
+        # 9 = CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
+        ctypes.CDLL("libcuda.so.1").cuFuncSetAttribute(ctypes.c_void_p(function), 9, 40)
+
+    hooks = triton.knobs.runtime.kernel_load_end_hook
+    if enable:
+        hooks.add(hint)
+    try:
+        yield
+    finally:
+        hooks.remove(hint)
+
+
 def _fsm_speculative(
     table: torch.Tensor, symbols: torch.Tensor, N: int, s0: int, out: torch.Tensor, mode: int, emit: torch.Tensor,
     offset: int, nvalid: int, clamp: bool,
@@ -1367,16 +1390,18 @@ def _fsm_speculative(
     """Speculate, check, repair; adds the outputs into ``out`` and returns True, or returns False with ``out``
     unchanged when the automaton does not synchronise."""
     W, device = table.shape[1], table.device
-    L = _FSM_SPEC_CHUNK
+    L = _FSM_SPEC_CHUNK_HIST if mode == FSM_EMIT_STATE and nvalid > 2 else _FSM_SPEC_CHUNK
     while L > _FSM_SPEC_WARM and triton.cdiv(N, L) < _FSM_SPEC_LANES:
         L //= 2
     n = triton.cdiv(N, L)
     nbins = max(2, triton.next_power_of_2(nvalid))
     entry, end = (torch.empty((n,), dtype=torch.int32, device=device) for _ in range(2))
     acc = torch.zeros_like(out)
-    _fsm_speculate[lambda META: (triton.cdiv(n, META["BLOCK"]),)](
-        table, emit, symbols, entry, end, acc, N, L, n, s0, W, offset, nvalid, _FSM_SPEC_WARM, mode, nbins, clamp
-    )
+    large_table = mode == FSM_EMIT_STATE and nvalid > 2 and table.numel() * table.element_size() > 1 << 15
+    with _prefer_l1(large_table):
+        _fsm_speculate[lambda META: (triton.cdiv(n, META["BLOCK"]),)](
+            table, emit, symbols, entry, end, acc, N, L, n, s0, W, offset, nvalid, _FSM_SPEC_WARM, mode, nbins, clamp
+        )
     for _ in range(_FSM_SPEC_ROUNDS):
         bad = torch.nonzero(entry[1:] != end[:-1]).view(-1) + 1
         if bad.numel() == 0:
