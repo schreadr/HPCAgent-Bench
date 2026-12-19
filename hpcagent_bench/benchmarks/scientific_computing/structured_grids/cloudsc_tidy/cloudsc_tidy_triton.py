@@ -2,12 +2,16 @@ import itertools
 import triton
 import triton.language as tl
 
-PTSPHY  = tl.constexpr(50.0)
-ZQTMST  = tl.constexpr(1.0 / PTSPHY)
-RLMIN   = tl.constexpr(1.0e-8)
-RAMIN   = tl.constexpr(1.0e-8)
-RALVDCP = tl.constexpr(2489.0792795374246)
-RALSDCP = tl.constexpr(2821.2152982440934)
+_PTSPHY  = 50.0
+_RALVDCP = 2489.0792795374246
+_RALSDCP = 2821.2152982440934
+
+
+RLMIN    = tl.constexpr(1.0e-8)
+RAMIN    = tl.constexpr(1.0e-8)
+ZQTMST   = tl.constexpr(1.0 / _PTSPHY)
+K_LIQ    = tl.constexpr(_RALVDCP / _PTSPHY)
+K_ICE    = tl.constexpr(_RALSDCP / _PTSPHY)
 
 @triton.autotune(
     configs=[
@@ -20,6 +24,7 @@ RALSDCP = tl.constexpr(2821.2152982440934)
 )
 @triton.jit
 def _kernel(zqx_l_ptr, zqx_i_ptr, zqx_v_ptr, za_ptr, ptend_q_ptr, ptend_t_ptr, N, BLOCK_SIZE: tl.constexpr):
+    dtype = zqx_l_ptr.dtype.element_ty
     offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < N
 
@@ -30,19 +35,19 @@ def _kernel(zqx_l_ptr, zqx_i_ptr, zqx_v_ptr, za_ptr, ptend_q_ptr, ptend_t_ptr, N
     ptend_q = tl.load(ptend_q_ptr + offs, mask=mask, other=0.0)
     ptend_t = tl.load(ptend_t_ptr + offs, mask=mask, other=0.0)
 
-    tidy = (zqx_l + zqx_i < RLMIN) | (za < RAMIN)
+    total = zqx_l + zqx_i
+    tidy = (total < tl.full((), RLMIN, dtype)) | (za < tl.full((), RAMIN, dtype))
 
-    move_l = tl.where(tidy, zqx_l, 0.0)
-    move_i = tl.where(tidy, zqx_i, 0.0)
-    move = move_l + move_i
+    ptend_q = tl.where(tidy, tl.fma(total, tl.full((), ZQTMST, dtype), ptend_q), ptend_q)
+    ptend_t = tl.where(
+        tidy,
+        tl.fma(zqx_i, -tl.full((), K_ICE, dtype), tl.fma(zqx_l, -tl.full((), K_LIQ, dtype), ptend_t)),
+        ptend_t,
+    )
+    zqx_v = tl.where(tidy, zqx_v + total, zqx_v)
 
-    ptend_q = ptend_q + move * ZQTMST
-    ptend_t = ptend_t - ZQTMST * (move_l * RALVDCP + move_i * RALSDCP)
-
-    zqx_v = zqx_v + move
-    zqx_l = zqx_l - move_l
-    zqx_i = zqx_i - move_i
-
+    zqx_l = tl.where(tidy, 0.0, zqx_l)
+    zqx_i = tl.where(tidy, 0.0, zqx_i)
     za = tl.where(tidy, 0.0, za)
 
     tl.store(zqx_l_ptr + offs, zqx_l, mask=mask)
