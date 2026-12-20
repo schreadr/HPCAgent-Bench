@@ -274,6 +274,55 @@ def _detect_hpcagent_cmd(repo_root: pathlib.Path) -> list[str]:
     return [sys.executable, "-m", "hpcagent_bench.cli"]
 
 
+class _TeeLogger:
+    """Mirror Python stdout/stderr and streamed subprocess output to console + log file."""
+
+    def __init__(self, log_path: pathlib.Path) -> None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log_path = log_path
+        self._file = log_path.open("w", encoding="utf-8", buffering=1)
+        self._orig_stdout = sys.stdout
+        self._orig_stderr = sys.stderr
+
+    def write(self, text: str, *, err: bool = False) -> int:
+        stream = self._orig_stderr if err else self._orig_stdout
+        stream.write(text)
+        stream.flush()
+        self._file.write(text)
+        self._file.flush()
+        return len(text)
+
+    def run_logged(self, cmd: list[str], *, cwd: pathlib.Path) -> int:
+        """Run ``cmd``, streaming combined stdout+stderr live to both console and log file."""
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            self.write(line)
+        return proc.wait()
+
+    def close(self) -> None:
+        self._file.close()
+
+
+class _TeeStream:
+    def __init__(self, logger: _TeeLogger, *, err: bool = False) -> None:
+        self._logger = logger
+        self._err = err
+
+    def write(self, text: str) -> int:
+        return self._logger.write(text, err=self._err)
+
+    def flush(self) -> None:
+        pass
+
+
 def _dwarf_title(dwarf: str) -> str:
     return dwarf.replace("_", " ").title()
 
@@ -306,6 +355,29 @@ def merge_bundles(args: argparse.Namespace) -> int:
     if args.clean and out_dir.exists():
         shutil.rmtree(out_dir)
 
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_path = pathlib.Path(args.log_file).resolve() if args.log_file else (out_dir / "merge_and_plot.log")
+    logger = _TeeLogger(log_path)
+    orig_stdout, orig_stderr = sys.stdout, sys.stderr
+    sys.stdout = _TeeStream(logger, err=False)  # type: ignore[assignment]
+    sys.stderr = _TeeStream(logger, err=True)  # type: ignore[assignment]
+    try:
+        return _merge_bundles_impl(args, repo_root, input_dir, out_dir, zips, numba_dbs, logger)
+    finally:
+        sys.stdout = orig_stdout
+        sys.stderr = orig_stderr
+        logger.close()
+
+
+def _merge_bundles_impl(
+    args: argparse.Namespace,
+    repo_root: pathlib.Path,
+    input_dir: pathlib.Path,
+    out_dir: pathlib.Path,
+    zips: list[pathlib.Path],
+    numba_dbs: list[pathlib.Path],
+    logger: _TeeLogger,
+) -> int:
     dbs_dir = out_dir / "dbs"
     roofline_dir = out_dir / "roofline"
     lib_dir = out_dir / "lib_compare"
@@ -663,6 +735,7 @@ def merge_bundles(args: argparse.Namespace) -> int:
         "=" * 78,
         f"Input dir:         {input_dir}",
         f"Output dir:        {out_dir}",
+        f"Log file:          {logger.log_path}",
         f"Template schema:   v{template_version}",
         "",
         f"Zip bundles merged ({len(zips)}):",
@@ -871,7 +944,7 @@ def merge_bundles(args: argparse.Namespace) -> int:
         any_plot_fail = False
         for label, cmd in plot_steps:
             print(f"\n>>> Plotting: {label}", flush=True)
-            rc = subprocess.run(cmd, cwd=repo_root).returncode
+            rc = logger.run_logged(cmd, cwd=repo_root)
             if rc != 0:
                 print(f"[WARN] Plot step '{label}' exited with code {rc}.", file=sys.stderr)
                 any_plot_fail = True
@@ -910,6 +983,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--clean",
         action="store_true",
         help="Remove existing --out-dir before merging to avoid stale files.",
+    )
+    p.add_argument(
+        "--log-file",
+        default=None,
+        help="Path to write full console log (default: <out-dir>/merge_and_plot.log).",
     )
     p.add_argument(
         "--no-plot",
