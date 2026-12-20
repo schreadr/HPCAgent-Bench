@@ -390,11 +390,18 @@ def _geomean_ci95(vals: list[float]) -> tuple[float, float, float]:
     return gm, float(lo), float(hi)
 
 
+def _is_custom_cuda(row: dict[str, Any]) -> bool:
+    """Return True if the baseline is a custom CUDA implementation rather than an off-the-shelf GPU library."""
+    lib = str(row.get("library") or "").strip().lower()
+    return "cuda" in lib or "custom" in lib
+
+
 def _save_plot(rows: list[dict[str, Any]], out_pdf: pathlib.Path, preset: str, datatype: str) -> None:
     """Render the library speedup figure in the exact HPCAgent-Bench `kernel_speedups` style.
 
-    Treats all kernels uniformly (no caveat distinction), uses a log2 speedup axis over Library,
-    and includes the right-hand Geomean summary column with its 95% confidence interval.
+    Marks each point by reference type—off-the-shelf GPU Library (filled circle) vs.
+    Custom CUDA implementation (filled triangle)—on a log2 speedup axis over Reference,
+    with per-group Geomean + 95% CI columns on the right.
     """
     plottable = [
         r
@@ -406,7 +413,21 @@ def _save_plot(rows: list[dict[str, Any]], out_pdf: pathlib.Path, preset: str, d
 
     plottable = sorted(plottable, key=lambda r: str(r["kernel"]))
     kernels = [str(r["kernel"]) for r in plottable]
-    ratios = {str(r["kernel"]): float(r["lib_median_ms"]) / float(r["triton_median_ms"]) for r in plottable}
+    lib_ratios = {
+        str(r["kernel"]): float(r["lib_median_ms"]) / float(r["triton_median_ms"])
+        for r in plottable
+        if not _is_custom_cuda(r)
+    }
+    custom_ratios = {
+        str(r["kernel"]): float(r["lib_median_ms"]) / float(r["triton_median_ms"])
+        for r in plottable
+        if _is_custom_cuda(r)
+    }
+
+    LIB_COLOR = "#7b4173"  # Triton purple (vendor/PyTorch GPU libraries)
+    CUSTOM_COLOR = "#0072B2"  # Okabe-Ito blue (custom CUDA C++ baselines)
+    LIB_LABEL = "Triton vs. GPU Library"
+    CUSTOM_LABEL = "Triton vs. Custom CUDA"
 
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
 
@@ -420,30 +441,56 @@ def _save_plot(rows: list[dict[str, Any]], out_pdf: pathlib.Path, preset: str, d
 
         style.apply()
         triton_color = palette.framework_color("triton")
-        triton_marker = palette.framework_marker("triton")
         ref_color = palette.framework_color("numba")  # same orange 1x baseline line as Numba plot
-        series = [
-            per_kernel.Series(
-                "Triton",
-                per_kernel.kernel_cells(ratios, kernels),
-                triton_color,
-                triton_marker,
-                True,
+
+        series: list[per_kernel.Series] = []
+        legend: list[Line2D] = []
+        if lib_ratios:
+            series.append(
+                per_kernel.Series(
+                    LIB_LABEL,
+                    per_kernel.kernel_cells(lib_ratios, kernels, fill=False),
+                    triton_color,
+                    "o",
+                    True,
+                )
             )
-        ]
-        metrics = [per_kernel.speedup_series_metric(series, "Speedup over Library", ref_color)]
-        legend = [
-            Line2D(
-                [],
-                [],
-                marker=palette.marker_style(triton_marker),
-                linestyle="none",
-                color=triton_color,
-                markersize=per_kernel.LEGEND_MARK_PT,
-                markerfacecolor=triton_color,
-                label="Triton",
+            legend.append(
+                Line2D(
+                    [],
+                    [],
+                    marker=palette.marker_style("o"),
+                    linestyle="none",
+                    color=triton_color,
+                    markersize=per_kernel.LEGEND_MARK_PT,
+                    markerfacecolor=triton_color,
+                    label=f"{LIB_LABEL} (n={len(lib_ratios)})",
+                )
             )
-        ]
+        if custom_ratios:
+            series.append(
+                per_kernel.Series(
+                    CUSTOM_LABEL,
+                    per_kernel.kernel_cells(custom_ratios, kernels, fill=False),
+                    CUSTOM_COLOR,
+                    "^",
+                    True,
+                )
+            )
+            legend.append(
+                Line2D(
+                    [],
+                    [],
+                    marker=palette.marker_style("^"),
+                    linestyle="none",
+                    color=CUSTOM_COLOR,
+                    markersize=per_kernel.LEGEND_MARK_PT,
+                    markerfacecolor=CUSTOM_COLOR,
+                    label=f"{CUSTOM_LABEL} (n={len(custom_ratios)})",
+                )
+            )
+
+        metrics = [per_kernel.speedup_series_metric(series, "Speedup over Ref.", ref_color)]
         fig = per_kernel.figure_panels(
             metrics,
             kernels,
@@ -475,19 +522,31 @@ def _save_plot(rows: list[dict[str, Any]], out_pdf: pathlib.Path, preset: str, d
     INK = "#1c1c1e"
     RULE = "#d6d6da"
     MINOR_RULE = "#e8e8ea"
-    TRITON_COLOR = "#7b4173"
     REF_COLOR = "#ff7f0e"
 
     short_map = _kernel_short_names()
     labels = [_wrap_kernel_label(short_map.get(k, k)) for k in kernels]
-    vals = [ratios[k] for k in kernels]
-    gm, gm_lo, gm_hi = _geomean_ci95(vals)
+
+    groups: list[tuple[str, dict[str, float], str, str]] = []
+    if lib_ratios:
+        groups.append((f"{LIB_LABEL} (n={len(lib_ratios)})", lib_ratios, LIB_COLOR, "o"))
+    if custom_ratios:
+        groups.append((f"{CUSTOM_LABEL} (n={len(custom_ratios)})", custom_ratios, CUSTOM_COLOR, "^"))
 
     n = len(kernels)
-    sep_x = n + 0.1
-    gm_x = n + 0.8
+    sep_x = n - 0.5 + 0.65
+    gm_xs = [sep_x + 0.65 + idx * 1.0 for idx in range(len(groups))]
+    gm_center = sum(gm_xs) / len(gm_xs)
 
-    fig, ax = plt.subplots(figsize=(7.0, 2.55))
+    all_y: list[float] = [1.0]
+    group_gms: list[tuple[float, float, float]] = []
+    for _, g_ratios, _, _ in groups:
+        g_vals = list(g_ratios.values())
+        gm, gm_lo, gm_hi = _geomean_ci95(g_vals)
+        group_gms.append((gm, gm_lo, gm_hi))
+        all_y.extend(g_vals + [gm, gm_lo, gm_hi])
+
+    fig, ax = plt.subplots(figsize=(max(7.0, 0.22 * n + 2.2), 2.75))
     fig.patch.set_facecolor("white")
     ax.set_facecolor("white")
     for side in ("top", "right", "bottom", "left"):
@@ -495,9 +554,9 @@ def _save_plot(rows: list[dict[str, Any]], out_pdf: pathlib.Path, preset: str, d
         ax.spines[side].set_linewidth(0.8)
 
     xs = np.arange(n, dtype=float)
+    x_of = {k: float(i) for i, k in enumerate(kernels)}
     ax.set_yscale("log", base=2)
 
-    all_y = vals + [1.0, gm, gm_lo, gm_hi]
     lo_exp = min(-2, math.floor(math.log2(min(all_y))) - 1)
     hi_exp = max(2, math.ceil(math.log2(max(all_y))) + 1)
     y_min = 2.0 ** (lo_exp - 0.35)
@@ -523,25 +582,40 @@ def _save_plot(rows: list[dict[str, Any]], out_pdf: pathlib.Path, preset: str, d
     ax.axhline(1.0, color=REF_COLOR, linewidth=1.1, zorder=2)
     ax.axvline(sep_x, color=RULE, linestyle=(0, (4, 4)), linewidth=0.9, zorder=1)
 
-    ax.scatter(xs, vals, s=26, color=TRITON_COLOR, marker="o", zorder=4)
+    legend_handles: list[Line2D] = []
+    for (g_label, g_ratios, g_color, g_marker), gm_x, (gm, gm_lo, gm_hi) in zip(groups, gm_xs, group_gms):
+        g_xs = [x_of[k] for k in kernels if k in g_ratios]
+        g_ys = [g_ratios[k] for k in kernels if k in g_ratios]
+        ax.scatter(g_xs, g_ys, s=26, color=g_color, marker=g_marker, zorder=4)
 
-    # Geomean marker, 95% CI bar, and rotated numeric label
-    ax.plot([gm_x, gm_x], [gm_lo, gm_hi], color=TRITON_COLOR, linewidth=1.3, alpha=0.85, zorder=3)
-    ax.scatter([gm_x], [gm], s=28, color=TRITON_COLOR, marker="o", zorder=5)
-    ax.text(
-        gm_x,
-        gm_hi * (2.0**0.25),
-        f"{gm:.2f}x",
-        rotation=90,
-        ha="center",
-        va="bottom",
-        fontsize=7.6,
-        color=TRITON_COLOR,
-        zorder=5,
-    )
+        ax.plot([gm_x, gm_x], [gm_lo, gm_hi], color=g_color, linewidth=1.3, alpha=0.85, zorder=3)
+        ax.scatter([gm_x], [gm], s=28, color=g_color, marker=g_marker, zorder=5)
+        ax.text(
+            gm_x,
+            gm_hi * (2.0**0.25),
+            f"{gm:.2f}x",
+            rotation=90,
+            ha="center",
+            va="bottom",
+            fontsize=7.6,
+            color=g_color,
+            zorder=5,
+        )
+        legend_handles.append(
+            Line2D(
+                [],
+                [],
+                marker=g_marker,
+                linestyle="none",
+                color=g_color,
+                markerfacecolor=g_color,
+                markersize=5.5,
+                label=g_label,
+            )
+        )
 
-    ax.set_xlim(-0.55, gm_x + 0.6)
-    ax.set_xticks(list(xs) + [gm_x])
+    ax.set_xlim(-0.55, gm_xs[-1] + 0.65)
+    ax.set_xticks(list(xs) + [gm_center])
     ax.set_xticklabels(labels + ["Geomean"], fontsize=7.6, color=INK)
     for tick_lbl in ax.get_xticklabels()[:-1]:
         tick_lbl.set_rotation(90)
@@ -553,27 +627,17 @@ def _save_plot(rows: list[dict[str, Any]], out_pdf: pathlib.Path, preset: str, d
     gm_lbl.set_va("top")
     ax.tick_params(axis="x", length=3.5, width=0.7, colors=INK)
 
-    ax.set_ylabel("Speedup over Library", fontsize=8.8, color=INK, labelpad=6)
+    ax.set_ylabel("Speedup over Ref.", fontsize=8.8, color=INK, labelpad=6)
 
-    legend_handles = [
-        Line2D(
-            [],
-            [],
-            marker="o",
-            linestyle="none",
-            color=TRITON_COLOR,
-            markerfacecolor=TRITON_COLOR,
-            markersize=5.5,
-            label="Triton",
-        )
-    ]
     fig.legend(
         handles=legend_handles,
         loc="lower center",
         bbox_to_anchor=(0.54, 0.01),
+        ncol=len(legend_handles),
         frameon=False,
         fontsize=7.8,
         handletextpad=0.3,
+        columnspacing=1.2,
     )
 
     fig.subplots_adjust(left=0.095, right=0.99, top=0.96, bottom=0.40)
