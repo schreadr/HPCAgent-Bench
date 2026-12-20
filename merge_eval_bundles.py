@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Merge evaluation bundles (zip archives + Numba SQLite DBs) for offline plotting.
+"""Merge evaluation bundles (zip archives + Numba SQLite DBs) and render all offline plots.
 
 Combines per-contributor bundles from ``run_full_eval.sh`` (typically in
-``results/all/*.zip``) together with a fresh Numba baseline database into a
-single unified directory (default: ``results/merged_all/``) ready for all
-offline plotting scripts:
+``results/all/*.zip``) together with a master Numba baseline database into a
+single unified directory (default: ``results/merged_all/``) and runs all
+offline plotting pipelines (overall + per-dwarf):
 
-  1. Triton vs. Numba speedups  (``hpcagent-bench plot kernel-speedups``)
-  2. Roofline + launch overhead (``rooflining/plot_roofline.py``)
-  3. Triton vs. GPU libraries   (``lib_references/compare_eval.py --plot-only``)
+  1. Triton vs. Numba speedups  (``hpcagent-bench plot kernel-speedups``, overall + per-dwarf)
+  2. Roofline + launch overhead (``rooflining/plot_roofline.py``, overall + per-category/dwarf)
+  3. Triton vs. GPU libraries   (``lib_references/compare_eval.py --plot-only``, overall + per-dwarf)
 
 Safety guarantees:
   - Uses loose ``numba*.db`` file(s) in ``--input-dir`` (or explicit ``--numba-db``)
-    instead of stale Numba DBs bundled inside older zips.
+    as the master Numba baseline instead of stale Numba DBs bundled inside older zips.
   - Builds ``dbs/merged_aligned.db`` + ``kernels_aligned.txt`` containing ONLY
     kernels where Triton and Numba have validated, timed rows with the EXACT
     same ``(preset, datatype)`` so ``kernel-speedups`` never compares mismatched
@@ -20,14 +20,15 @@ Safety guarantees:
   - Emits a full alignment and missing-data audit to stdout and ``merge_report.txt``.
 
 Examples:
-  # Merge results/all/ into results/merged_all/ and print alignment report + plot commands
-  python3 merge_eval_bundles.py
+  # Merge results/all/ and generate all overall + per-dwarf plots (no GPU needed)
+  uv run python merge_eval_bundles.py --clean
 
-  # Merge and immediately run all offline plotting scripts (requires project venv / uv)
-  uv run python merge_eval_bundles.py --plot
+  # Merge only (works anywhere with plain Python 3, skips matplotlib/uv plots)
+  python3 merge_eval_bundles.py --clean --no-plot
 
-  # Specify a custom Numba DB explicitly
-  uv run python merge_eval_bundles.py --numba-db results/all/numba_XL-if-possible_fp32-if-allowed.db --plot
+  # Specify explicit Numba DB(s) as the master baseline
+  uv run python merge_eval_bundles.py --clean \
+      --numba-db results/all/numba_XL-if-possible_fp32-if-allowed.db
 """
 
 from __future__ import annotations
@@ -70,6 +71,22 @@ CSV_FIELDS = [
 ]
 
 CANON_KEY_COLS = ("run", "column", "kernel", "preset", "datatype")
+
+DWARF_ORDER = [
+    "backtrack_branch_bound",
+    "combinational_logic",
+    "dense_linear_algebra",
+    "dynamic_programming",
+    "finite_state_machine",
+    "graph_traversal",
+    "graphical_models",
+    "map_reduce",
+    "n_body_methods",
+    "sparse_linear_algebra",
+    "spectral_methods",
+    "structured_grids",
+    "unstructured_grids",
+]
 
 
 def _geomean(vals: list[float]) -> float | None:
@@ -130,7 +147,6 @@ def _write_canon_db(
 
     con = sqlite3.connect(out_path)
     try:
-        # Clear every data table while preserving exact schema & PRAGMA user_version
         tables = [
             r[0]
             for r in con.execute(
@@ -153,16 +169,83 @@ def _write_canon_db(
         con.close()
 
 
-def _load_canonical_kernel_order(repo_root: pathlib.Path) -> list[str]:
-    all_file = repo_root / "kernels_eval" / "all_kernels.txt"
-    if not all_file.is_file():
-        return []
-    out: list[str] = []
-    for line in all_file.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if s and not s.startswith("#"):
-            out.append(s)
-    return out
+def _load_dwarf_mapping(repo_root: pathlib.Path) -> tuple[list[str], dict[str, str]]:
+    """Return ``(canonical_kernel_order, kernel_to_dwarf)`` from ``kernels_eval/``."""
+    order: list[str] = []
+    kernel_to_dwarf: dict[str, str] = {}
+    ke_dir = repo_root / "kernels_eval"
+
+    # Parse all_kernels.txt first (preserves canonical ordering + # <dwarf> headers)
+    all_file = ke_dir / "all_kernels.txt"
+    if all_file.is_file():
+        current_dwarf = ""
+        for line in all_file.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("#"):
+                cand = s.lstrip("#").strip()
+                if cand in DWARF_ORDER:
+                    current_dwarf = cand
+                continue
+            order.append(s)
+            if current_dwarf:
+                kernel_to_dwarf[s] = current_dwarf
+
+    # Fill any missing kernels from individual kernels_eval/<dwarf>.txt files
+    for dwarf in DWARF_ORDER:
+        df = ke_dir / f"{dwarf}.txt"
+        if not df.is_file():
+            continue
+        for line in df.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                kernel_to_dwarf.setdefault(s, dwarf)
+                if s not in order:
+                    order.append(s)
+
+    return order, kernel_to_dwarf
+
+
+def _build_lib_payload(
+    rows: list[dict[str, Any]],
+    gpu: str,
+    warmup: int,
+    repeat: int,
+    triton_source: str,
+) -> tuple[dict[str, Any], float | None, float | None, int, int]:
+    exact_ratios: list[float] = []
+    all_ratios: list[float] = []
+    presets = sorted({str(r.get("preset", "")) for r in rows if r.get("preset")})
+    for r in rows:
+        rat = r.get("lib_over_triton")
+        if rat is not None and r.get("status") == "ok":
+            all_ratios.append(float(rat))
+            if r.get("fairness") == "exact":
+                exact_ratios.append(float(rat))
+    gm_exact = _geomean(exact_ratios)
+    gm_all = _geomean(all_ratios)
+    preset_label = presets[0] if len(presets) == 1 else "+".join(presets) or "XL"
+    payload = {
+        "gpu": gpu or "NVIDIA GeForce RTX 5060 Ti",
+        "preset": preset_label,
+        "datatype": "fp32-if-allowed",
+        "warmup": warmup,
+        "repeat": repeat,
+        "triton_source": triton_source,
+        "geomean_lib_over_triton_exact": gm_exact,
+        "geomean_lib_over_triton_all": gm_all,
+        "results": rows,
+    }
+    return payload, gm_exact, gm_all, len(exact_ratios), len(all_ratios)
+
+
+def _is_plottable_lib_row(row: dict[str, Any]) -> bool:
+    return bool(
+        row.get("status") == "ok"
+        and row.get("lib_median_ms")
+        and row.get("triton_median_ms")
+    )
 
 
 def _detect_python_cmd(repo_root: pathlib.Path) -> list[str]:
@@ -189,6 +272,10 @@ def _detect_hpcagent_cmd(repo_root: pathlib.Path) -> list[str]:
     if cli:
         return [cli]
     return [sys.executable, "-m", "hpcagent_bench.cli"]
+
+
+def _dwarf_title(dwarf: str) -> str:
+    return dwarf.replace("_", " ").title()
 
 
 def merge_bundles(args: argparse.Namespace) -> int:
@@ -222,8 +309,23 @@ def merge_bundles(args: argparse.Namespace) -> int:
     dbs_dir = out_dir / "dbs"
     roofline_dir = out_dir / "roofline"
     lib_dir = out_dir / "lib_compare"
+    lib_by_dwarf_dir = lib_dir / "by_dwarf"
+    lib_plots_dir = lib_dir / "plots"
+    lib_plots_dwarf_dir = lib_plots_dir / "by_dwarf"
     plots_dir = out_dir / "plots"
-    for d in (dbs_dir, roofline_dir, lib_dir, plots_dir):
+    plots_dwarf_dir = plots_dir / "by_dwarf"
+    dwarf_tags_dir = out_dir / "dwarf_tags"
+    for d in (
+        dbs_dir,
+        roofline_dir,
+        lib_dir,
+        lib_by_dwarf_dir,
+        lib_plots_dir,
+        lib_plots_dwarf_dir,
+        plots_dir,
+        plots_dwarf_dir,
+        dwarf_tags_dir,
+    ):
         d.mkdir(parents=True, exist_ok=True)
 
     # Track highest-schema DB bytes to use as schema template
@@ -243,7 +345,7 @@ def merge_bundles(args: argparse.Namespace) -> int:
     lib_meta_warmup = 1
     lib_meta_repeat = 10
 
-    # 1. Read loose Numba DB(s)
+    # 1. Read loose / explicit master Numba DB(s)
     numba_source_desc: list[str] = []
     if numba_dbs:
         for ndb in numba_dbs:
@@ -326,8 +428,8 @@ def merge_bundles(args: argparse.Namespace) -> int:
                         dest = roofline_dir / fname
                         dest.write_bytes(zf.read(member))
 
-                # Library comparison JSON
-                elif "lib_compare" in parts and fname.endswith(".json"):
+                # Library comparison JSON (may live in lib_compare/ or plots_roofline_lib/)
+                elif fname.startswith("lib_compare_") and fname.endswith(".json"):
                     payload = json.loads(zf.read(member).decode("utf-8"))
                     if isinstance(payload, dict):
                         if not lib_meta_gpu and payload.get("gpu"):
@@ -359,13 +461,12 @@ def merge_bundles(args: argparse.Namespace) -> int:
         print("ERROR: no SQLite databases found in inputs.", file=sys.stderr)
         return 1
 
-    # Verify schema columns of numba rows match template (canon table compatibility)
     missing_canon_cols = [c for c in CANON_KEY_COLS if c not in template_cols]
     if missing_canon_cols:
         print(f"ERROR: template DB missing required canon columns: {missing_canon_cols}", file=sys.stderr)
         return 1
 
-    # 3. Check Triton vs. Numba alignment
+    # 3. Check Triton vs. Numba alignment (Numba DB is master)
     triton_by_kernel: dict[str, list[dict[str, Any]]] = {}
     for r in triton_merged.values():
         triton_by_kernel.setdefault(str(r["kernel"]), []).append(r)
@@ -381,7 +482,7 @@ def merge_bundles(args: argparse.Namespace) -> int:
     missing_numba: list[tuple[str, str, str]] = []
     unaligned_invalid: list[tuple[str, str]] = []
 
-    canon_order = _load_canonical_kernel_order(repo_root)
+    canon_order, kernel_to_dwarf = _load_dwarf_mapping(repo_root)
     order_rank = {k: i for i, k in enumerate(canon_order)}
 
     def _sort_kernels(ks: set[str] | list[str]) -> list[str]:
@@ -398,17 +499,23 @@ def merge_bundles(args: argparse.Namespace) -> int:
             missing_numba.append((k, str(t0["preset"]), str(t0["datatype"])))
             continue
         if not t_valid:
-            unaligned_invalid.append((k, f"triton not validated/timed ({t_rows[0].get('status')}/{t_rows[0].get('failure')})"))
+            unaligned_invalid.append(
+                (k, f"triton not validated/timed ({t_rows[0].get('status')}/{t_rows[0].get('failure')})")
+            )
             continue
         if not n_valid:
-            unaligned_invalid.append((k, f"numba not validated/timed ({n_rows[0].get('status')}/{n_rows[0].get('failure')})"))
+            unaligned_invalid.append(
+                (k, f"numba not validated/timed ({n_rows[0].get('status')}/{n_rows[0].get('failure')})")
+            )
             continue
 
-        # Prefer XL match if multiple presets exist, else any exact (preset, datatype) match
-        t_valid_sorted = sorted(t_valid, key=lambda r: (0 if r["preset"] == "XL" else 1, -int(r.get("ts_ms") or 0)))
+        # Numba is master: prefer XL if master has multiple presets, pick Triton matching (preset, datatype)
+        n_valid_sorted = sorted(
+            n_valid, key=lambda r: (0 if r["preset"] == "XL" else 1, -int(r.get("ts_ms") or 0))
+        )
         matched_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
-        for tr in t_valid_sorted:
-            for nr in n_valid:
+        for nr in n_valid_sorted:
+            for tr in t_valid:
                 if tr["preset"] == nr["preset"] and tr["datatype"] == nr["datatype"]:
                     matched_pair = (tr, nr)
                     break
@@ -419,7 +526,6 @@ def merge_bundles(args: argparse.Namespace) -> int:
             aligned_rows.extend(matched_pair)
             aligned_kernels.append(k)
         else:
-            # Distinguish datatype mismatch (same preset) vs preset mismatch
             t_presets = {str(r["preset"]) for r in t_valid}
             n_presets = {str(r["preset"]) for r in n_valid}
             common_presets = sorted(t_presets & n_presets)
@@ -435,8 +541,11 @@ def merge_bundles(args: argparse.Namespace) -> int:
 
     extra_numba_only = _sort_kernels(set(numba_by_kernel) - set(triton_by_kernel))
     invalid_numba_extra = [
-        (k, f"{numba_by_kernel[k][0].get('preset')}/{numba_by_kernel[k][0].get('datatype')} "
-            f"status={numba_by_kernel[k][0].get('status')} failure={numba_by_kernel[k][0].get('failure')!r}")
+        (
+            k,
+            f"{numba_by_kernel[k][0].get('preset')}/{numba_by_kernel[k][0].get('datatype')} "
+            f"status={numba_by_kernel[k][0].get('status')} failure={numba_by_kernel[k][0].get('failure')!r}",
+        )
         for k in extra_numba_only
         if not any(_is_valid_timed(r) for r in numba_by_kernel[k])
     ]
@@ -455,7 +564,7 @@ def merge_bundles(args: argparse.Namespace) -> int:
     missing_roofline = _sort_kernels(triton_kernel_set - roofline_complete)
     missing_lib_compare = _sort_kernels(triton_kernel_set - set(lib_results_by_kernel))
 
-    # 4. Write merged SQLite DBs + kernel list files
+    # 4. Write merged SQLite DBs + overall & per-dwarf kernel tag files
     triton_db_out = dbs_dir / "triton_all.db"
     numba_db_out = dbs_dir / "numba_all.db"
     merged_all_db_out = dbs_dir / "merged_all.db"
@@ -471,7 +580,9 @@ def merge_bundles(args: argparse.Namespace) -> int:
     _write_canon_db(merged_aligned_db_out, template_bytes, aligned_rows)
 
     aligned_kernels_file = out_dir / "kernels_aligned.txt"
-    aligned_kernels_file.write_text("\n".join(aligned_kernels) + ("\n" if aligned_kernels else ""), encoding="utf-8")
+    aligned_kernels_file.write_text(
+        "\n".join(aligned_kernels) + ("\n" if aligned_kernels else ""), encoding="utf-8"
+    )
 
     triton_kernels_file = out_dir / "kernels_triton.txt"
     triton_kernels_file.write_text(
@@ -479,44 +590,72 @@ def merge_bundles(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
 
-    # 5. Write merged lib_compare JSON + CSV
-    ordered_lib_rows = [lib_results_by_kernel[k] for k in _sort_kernels(list(lib_results_by_kernel.keys()))]
-    exact_ratios: list[float] = []
-    all_ratios: list[float] = []
-    lib_presets = sorted({str(r.get("preset", "")) for r in ordered_lib_rows if r.get("preset")})
-    for r in ordered_lib_rows:
-        rat = r.get("lib_over_triton")
-        if rat is not None and r.get("status") == "ok":
-            all_ratios.append(float(rat))
-            if r.get("fairness") == "exact":
-                exact_ratios.append(float(rat))
+    # Per-dwarf aligned tag files (for per-dwarf Triton vs. Numba speedup plots)
+    aligned_by_dwarf: dict[str, list[str]] = {}
+    for k in aligned_kernels:
+        dwarf = kernel_to_dwarf.get(k, "other")
+        aligned_by_dwarf.setdefault(dwarf, []).append(k)
 
-    gm_exact = _geomean(exact_ratios)
-    gm_all = _geomean(all_ratios)
-    preset_label = lib_presets[0] if len(lib_presets) == 1 else "+".join(lib_presets) or "XL"
+    dwarf_speedup_tags: list[tuple[str, pathlib.Path, int]] = []
+    all_dwarfs = [*DWARF_ORDER, *(d for d in sorted(aligned_by_dwarf) if d not in DWARF_ORDER)]
+    for dwarf in all_dwarfs:
+        ks = aligned_by_dwarf.get(dwarf, [])
+        if not ks:
+            continue
+        tag_path = dwarf_tags_dir / f"speedups_{dwarf}.txt"
+        tag_path.write_text("\n".join(ks) + "\n", encoding="utf-8")
+        dwarf_speedup_tags.append((dwarf, tag_path, len(ks)))
+
+    # 5. Write merged overall + per-dwarf lib_compare JSON + CSV
+    ordered_lib_rows = [
+        lib_results_by_kernel[k] for k in _sort_kernels(list(lib_results_by_kernel.keys()))
+    ]
+    lib_payload, gm_exact, gm_all, n_exact, n_all = _build_lib_payload(
+        ordered_lib_rows,
+        lib_meta_gpu,
+        lib_meta_warmup,
+        lib_meta_repeat,
+        str(triton_db_out),
+    )
 
     lib_json_out = lib_dir / "lib_compare_all.json"
     lib_csv_out = lib_dir / "lib_compare_all.csv"
-    lib_payload = {
-        "gpu": lib_meta_gpu or "NVIDIA GeForce RTX 5060 Ti",
-        "preset": preset_label,
-        "datatype": "fp32-if-allowed",
-        "warmup": lib_meta_warmup,
-        "repeat": lib_meta_repeat,
-        "triton_source": str(triton_db_out),
-        "geomean_lib_over_triton_exact": gm_exact,
-        "geomean_lib_over_triton_all": gm_all,
-        "results": ordered_lib_rows,
-    }
     lib_json_out.write_text(json.dumps(lib_payload, indent=2), encoding="utf-8")
     with lib_csv_out.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(ordered_lib_rows)
 
+    lib_by_dwarf: dict[str, list[dict[str, Any]]] = {}
+    for r in ordered_lib_rows:
+        dwarf = kernel_to_dwarf.get(str(r["kernel"]), "other")
+        lib_by_dwarf.setdefault(dwarf, []).append(r)
+
+    dwarf_lib_jsons: list[tuple[str, pathlib.Path, int]] = []
+    lib_dwarfs = [*DWARF_ORDER, *(d for d in sorted(lib_by_dwarf) if d not in DWARF_ORDER)]
+    for dwarf in lib_dwarfs:
+        drows = lib_by_dwarf.get(dwarf, [])
+        plottable = [r for r in drows if _is_plottable_lib_row(r)]
+        if not plottable:
+            continue
+        d_payload, _, _, _, _ = _build_lib_payload(
+            drows,
+            lib_meta_gpu,
+            lib_meta_warmup,
+            lib_meta_repeat,
+            str(triton_db_out),
+        )
+        d_json = lib_by_dwarf_dir / f"lib_compare_{dwarf}.json"
+        d_json.write_text(json.dumps(d_payload, indent=2), encoding="utf-8")
+        dwarf_lib_jsons.append((dwarf, d_json, len(plottable)))
+
     # 6. Build and print Alignment & Missing-Data Report
-    triton_hw = sorted({(r.get("node", ""), r.get("gpu", ""), r.get("execution", "")) for r in triton_merged.values()})
-    numba_hw = sorted({(r.get("node", ""), r.get("cpu", ""), r.get("execution", "")) for r in numba_merged.values()})
+    triton_hw = sorted(
+        {(r.get("node", ""), r.get("gpu", ""), r.get("execution", "")) for r in triton_merged.values()}
+    )
+    numba_hw = sorted(
+        {(r.get("node", ""), r.get("cpu", ""), r.get("execution", "")) for r in numba_merged.values()}
+    )
 
     report_lines: list[str] = [
         "=" * 78,
@@ -529,7 +668,7 @@ def merge_bundles(args: argparse.Namespace) -> int:
         f"Zip bundles merged ({len(zips)}):",
         *zip_summaries,
         "",
-        f"Numba DB source(s) ({len(numba_source_desc)}):",
+        f"Master Numba DB source(s) ({len(numba_source_desc)}):",
         *[f"  - {s}" for s in numba_source_desc],
         "",
         "Hardware / Data Sources:",
@@ -539,17 +678,24 @@ def merge_bundles(args: argparse.Namespace) -> int:
         "Merged Totals:",
         f"  Triton kernels (dbs/triton_all.db):         {len(triton_by_kernel)}",
         f"  Numba kernels  (dbs/numba_all.db):          {len(numba_by_kernel)}",
-        f"  Strictly aligned Triton+Numba pairs:        {len(aligned_kernels)}  -> dbs/merged_aligned.db",
+        f"  Strictly aligned Triton+Numba pairs:        {len(aligned_kernels)}  -> dbs/merged_aligned.db ({len(dwarf_speedup_tags)} dwarfs)",
         f"  Roofline kernels (roofline/*.csv+meta):     {len(roofline_complete)}",
-        f"  Lib-compare kernels (lib_compare_all.json): {len(ordered_lib_rows)}",
+        f"  Lib-compare kernels (lib_compare_all.json): {len(ordered_lib_rows)} ({len(dwarf_lib_jsons)} plottable dwarfs)",
     ]
     if gm_exact is not None:
-        report_lines.append(f"    Geomean Lib/Triton (exact, n={len(exact_ratios)}): {gm_exact:.3f}x")
+        report_lines.append(f"    Geomean Lib/Triton (exact, n={n_exact}): {gm_exact:.3f}x")
     if gm_all is not None:
-        report_lines.append(f"    Geomean Lib/Triton (all,   n={len(all_ratios)}): {gm_all:.3f}x")
+        report_lines.append(f"    Geomean Lib/Triton (all,   n={n_all}): {gm_all:.3f}x")
 
     report_lines.extend(["", "Alignment & Missing-Data Audit:"])
-    if not (preset_mismatches or dtype_mismatches or missing_numba or unaligned_invalid or missing_roofline or missing_lib_compare):
+    if not (
+        preset_mismatches
+        or dtype_mismatches
+        or missing_numba
+        or unaligned_invalid
+        or missing_roofline
+        or missing_lib_compare
+    ):
         report_lines.append("  All Triton kernels are 100% aligned with Numba, Roofline, and Lib-compare!")
     else:
         if preset_mismatches:
@@ -569,9 +715,13 @@ def merge_bundles(args: argparse.Namespace) -> int:
             for k, reason in unaligned_invalid:
                 report_lines.append(f"    - {k}: {reason}")
         if missing_roofline:
-            report_lines.append(f"  Missing Roofline (.csv/.meta.json) ({len(missing_roofline)}): {', '.join(missing_roofline)}")
+            report_lines.append(
+                f"  Missing Roofline (.csv/.meta.json) ({len(missing_roofline)}): {', '.join(missing_roofline)}"
+            )
         if missing_lib_compare:
-            report_lines.append(f"  Missing Lib-compare ({len(missing_lib_compare)}): {', '.join(missing_lib_compare)}")
+            report_lines.append(
+                f"  Missing Lib-compare ({len(missing_lib_compare)}): {', '.join(missing_lib_compare)}"
+            )
 
     if extra_numba_only:
         report_lines.append("")
@@ -579,7 +729,11 @@ def merge_bundles(args: argparse.Namespace) -> int:
             f"  Extra Numba kernels waiting for Triton bundle ({len(extra_numba_only)}): {', '.join(extra_numba_only)}"
         )
         if invalid_numba_extra:
-            report_lines.append("    (Untimed/failed among these: " + "; ".join(f"{k}: {r}" for k, r in invalid_numba_extra) + ")")
+            report_lines.append(
+                "    (Untimed/failed among these: "
+                + "; ".join(f"{k}: {r}" for k, r in invalid_numba_extra)
+                + ")"
+            )
 
     if warnings_list:
         report_lines.extend(["", f"Warnings ({len(warnings_list)}):"])
@@ -589,25 +743,12 @@ def merge_bundles(args: argparse.Namespace) -> int:
     report_lines.extend(
         [
             "",
-            "Offline Plotting Commands (run from repo root):",
-            "  # 1. Triton vs. Numba Speedups (strictly aligned pairs only):",
-            f"  uv run hpcagent-bench plot kernel-speedups \\",
-            f"      --canon-db {rel_out}/dbs/merged_aligned.db \\",
-            f"      --canon-columns triton --baseline numba \\",
-            f"      --tag-file {rel_out}/kernels_aligned.txt \\",
-            f"      --out {rel_out}/plots/speedups_aligned.pdf",
-            "",
-            "  # 2. Roofline + Per-Category + Launch Overhead:",
-            f"  uv run python rooflining/plot_roofline.py \\",
-            f"      --input-dir {rel_out}/roofline \\",
-            f"      --out-prefix {rel_out}/roofline/roofline_summary \\",
-            f"      --precision auto --theoretical --alg-time wall --per-category --mode sum --allow-inst-fallback \\",
-            f"      --canon-db {rel_out}/dbs/triton_all.db --canon-column triton",
-            "",
-            "  # 3. Triton vs. GPU Library Reference Comparison:",
-            f"  uv run python lib_references/compare_eval.py \\",
-            f"      --plot-only {rel_out}/lib_compare/lib_compare_all.json \\",
-            f"      --out-dir {rel_out}/lib_compare/plots",
+            "Plot Outputs (generated unless --no-plot is passed):",
+            f"  - Speedups (overall):         {rel_out}/plots/speedups_aligned.pdf",
+            f"  - Speedups (per dwarf, {len(dwarf_speedup_tags):2d}):   {rel_out}/plots/by_dwarf/speedups_<dwarf>.pdf",
+            f"  - Roofline (overall + dwarf): {rel_out}/roofline/roofline_summary_*.{{png,pdf}}",
+            f"  - Lib compare (overall):      {rel_out}/lib_compare/plots/lib_compare_all.{{png,pdf}}",
+            f"  - Lib compare (per dwarf, {len(dwarf_lib_jsons):2d}): {rel_out}/lib_compare/plots/by_dwarf/lib_compare_<dwarf>.{{png,pdf}}",
             "=" * 78,
         ]
     )
@@ -616,15 +757,17 @@ def merge_bundles(args: argparse.Namespace) -> int:
     (out_dir / "merge_report.txt").write_text(report_text, encoding="utf-8")
     print(report_text, end="")
 
-    # 7. Optional offline plotting
-    if args.plot:
+    # 7. Run all offline plotting scripts (overall + per-dwarf) unless --no-plot
+    if not args.no_plot:
         py_cmd = _detect_python_cmd(repo_root)
         cli_cmd = _detect_hpcagent_cmd(repo_root)
         plot_steps: list[tuple[str, list[str]]] = []
+
+        # 7a. Overall + per-dwarf Triton vs. Numba speedups
         if aligned_kernels:
             plot_steps.append(
                 (
-                    "Triton vs. Numba speedups",
+                    f"Triton vs. Numba speedups (overall, n={len(aligned_kernels)})",
                     [
                         *cli_cmd,
                         "plot",
@@ -642,10 +785,35 @@ def merge_bundles(args: argparse.Namespace) -> int:
                     ],
                 )
             )
+            for dwarf, tag_path, cnt in dwarf_speedup_tags:
+                plot_steps.append(
+                    (
+                        f"Triton vs. Numba speedups [{dwarf}] (n={cnt})",
+                        [
+                            *cli_cmd,
+                            "plot",
+                            "kernel-speedups",
+                            "--canon-db",
+                            str(merged_aligned_db_out),
+                            "--canon-columns",
+                            "triton",
+                            "--baseline",
+                            "numba",
+                            "--tag-file",
+                            str(tag_path),
+                            "--title",
+                            f"Triton vs. Numba Speedups — {_dwarf_title(dwarf)}",
+                            "--out",
+                            str(plots_dwarf_dir / f"speedups_{dwarf}.pdf"),
+                        ],
+                    )
+                )
+
+        # 7b. Roofline + per-category + launch overhead
         if roofline_complete:
             plot_steps.append(
                 (
-                    "Roofline + Launch Overhead",
+                    f"Roofline + per-dwarf + Launch Overhead (n={len(roofline_complete)})",
                     [
                         *py_cmd,
                         str(repo_root / "rooflining" / "plot_roofline.py"),
@@ -669,25 +837,40 @@ def merge_bundles(args: argparse.Namespace) -> int:
                     ],
                 )
             )
-        if ordered_lib_rows:
+
+        # 7c. Overall + per-dwarf GPU library comparison
+        if any(_is_plottable_lib_row(r) for r in ordered_lib_rows):
             plot_steps.append(
                 (
-                    "GPU Library Comparison",
+                    f"GPU Library Comparison (overall, n={n_all})",
                     [
                         *py_cmd,
                         str(repo_root / "lib_references" / "compare_eval.py"),
                         "--plot-only",
                         str(lib_json_out),
                         "--out-dir",
-                        str(lib_dir / "plots"),
+                        str(lib_plots_dir),
                     ],
                 )
             )
+            for dwarf, d_json, cnt in dwarf_lib_jsons:
+                plot_steps.append(
+                    (
+                        f"GPU Library Comparison [{dwarf}] (n={cnt})",
+                        [
+                            *py_cmd,
+                            str(repo_root / "lib_references" / "compare_eval.py"),
+                            "--plot-only",
+                            str(d_json),
+                            "--out-dir",
+                            str(lib_plots_dwarf_dir),
+                        ],
+                    )
+                )
 
         any_plot_fail = False
         for label, cmd in plot_steps:
-            print(f"\n>>> Running offline plot: {label}")
-            print("    " + " ".join(cmd), flush=True)
+            print(f"\n>>> Plotting: {label}", flush=True)
             rc = subprocess.run(cmd, cwd=repo_root).returncode
             if rc != 0:
                 print(f"[WARN] Plot step '{label}' exited with code {rc}.", file=sys.stderr)
@@ -700,7 +883,7 @@ def merge_bundles(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Merge HPCAgent-Bench evaluation zip bundles and Numba DB(s) for offline plotting."
+        description="Merge HPCAgent-Bench evaluation zip bundles and Numba DB(s) and render all offline plots."
     )
     p.add_argument(
         "--input-dir",
@@ -711,7 +894,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--numba-db",
         action="append",
         default=None,
-        help="Explicit Numba SQLite DB path(s) to merge (repeatable). Default: auto-detect numba*.db in --input-dir.",
+        help="Explicit master Numba SQLite DB path(s) (repeatable). Default: auto-detect numba*.db in --input-dir.",
     )
     p.add_argument(
         "--out-dir",
@@ -729,9 +912,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove existing --out-dir before merging to avoid stale files.",
     )
     p.add_argument(
-        "--plot",
+        "--no-plot",
         action="store_true",
-        help="Run all three offline plotting scripts after merging.",
+        help="Merge data and write audit report only, skipping all offline plotting steps.",
     )
     return p
 
