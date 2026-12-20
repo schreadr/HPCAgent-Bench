@@ -39,6 +39,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -323,6 +324,34 @@ class _TeeStream:
         pass
 
 
+def _parse_ignored_kernels(ignore_args: list[str] | None, ignore_file: str | None) -> set[str]:
+    ignored: set[str] = set()
+    for item in ignore_args or []:
+        for tok in re.split(r"[\s,]+", item.strip()):
+            if tok:
+                ignored.add(tok)
+    if ignore_file:
+        fp = pathlib.Path(ignore_file)
+        if not fp.is_file():
+            raise FileNotFoundError(f"--ignore-file not found: {fp}")
+        for line in fp.read_text(encoding="utf-8").splitlines():
+            s = line.split("#", 1)[0].strip()
+            if s:
+                ignored.add(s)
+    return ignored
+
+
+def _roofline_kernel_name(fname: str) -> str | None:
+    """Map a roofline per-kernel artifact filename to its kernel name."""
+    for suffix in (".meta.json", ".discovered.json", ".csv"):
+        if fname.endswith(suffix):
+            return fname[: -len(suffix)]
+    if fname.endswith(".ncu-repz"):
+        stem = fname[: -len(".ncu-repz")]
+        return re.sub(r"_g\d+$", "", stem)
+    return None
+
+
 def _dwarf_title(dwarf: str) -> str:
     return dwarf.replace("_", " ").title()
 
@@ -355,6 +384,12 @@ def merge_bundles(args: argparse.Namespace) -> int:
     if args.clean and out_dir.exists():
         shutil.rmtree(out_dir)
 
+    try:
+        ignored_kernels = _parse_ignored_kernels(args.ignore, args.ignore_file)
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = pathlib.Path(args.log_file).resolve() if args.log_file else (out_dir / "merge_and_plot.log")
     logger = _TeeLogger(log_path)
@@ -362,7 +397,9 @@ def merge_bundles(args: argparse.Namespace) -> int:
     sys.stdout = _TeeStream(logger, err=False)  # type: ignore[assignment]
     sys.stderr = _TeeStream(logger, err=True)  # type: ignore[assignment]
     try:
-        return _merge_bundles_impl(args, repo_root, input_dir, out_dir, zips, numba_dbs, logger)
+        return _merge_bundles_impl(
+            args, repo_root, input_dir, out_dir, zips, numba_dbs, ignored_kernels, logger
+        )
     finally:
         sys.stdout = orig_stdout
         sys.stderr = orig_stderr
@@ -376,6 +413,7 @@ def _merge_bundles_impl(
     out_dir: pathlib.Path,
     zips: list[pathlib.Path],
     numba_dbs: list[pathlib.Path],
+    ignored_kernels: set[str],
     logger: _TeeLogger,
 ) -> int:
     dbs_dir = out_dir / "dbs"
@@ -428,6 +466,8 @@ def _merge_bundles_impl(
             for r in rows:
                 if r.get("column") != "numba":
                     continue
+                if str(r.get("kernel", "")) in ignored_kernels:
+                    continue
                 key = tuple(r[c] for c in CANON_KEY_COLS)
                 if key not in numba_merged or _prefer_row(r, numba_merged[key]):
                     numba_merged[key] = r
@@ -461,9 +501,11 @@ def _merge_bundles_impl(
                         for r in rows:
                             if r.get("column") != "triton":
                                 continue
+                            kname = str(r["kernel"])
+                            if kname in ignored_kernels:
+                                continue
                             z_triton_cnt += 1
                             key = tuple(r[c] for c in CANON_KEY_COLS)
-                            kname = str(r["kernel"])
                             if key in triton_merged:
                                 warnings_list.append(
                                     f"Duplicate Triton key {key}: {zpath.name} vs {triton_sources.get(kname)}"
@@ -475,6 +517,8 @@ def _merge_bundles_impl(
                         numba_source_desc.append(f"{zpath.name}::{fname} (schema v{ver}, {len(rows)} rows)")
                         for r in rows:
                             if r.get("column") != "numba":
+                                continue
+                            if str(r.get("kernel", "")) in ignored_kernels:
                                 continue
                             key = tuple(r[c] for c in CANON_KEY_COLS)
                             if key not in numba_merged or _prefer_row(r, numba_merged[key]):
@@ -488,15 +532,17 @@ def _merge_bundles_impl(
                         continue
                     if fname.endswith(".ncu-repz") and not args.include_ncu_repz:
                         continue
-                    if fname.endswith((".csv", ".meta.json", ".discovered.json", ".ncu-repz")):
+                    rkname = _roofline_kernel_name(fname)
+                    if rkname is not None:
+                        if rkname in ignored_kernels:
+                            continue
                         if fname.endswith(".meta.json"):
-                            kname = fname[: -len(".meta.json")]
-                            if kname in roofline_seen and roofline_seen[kname] != zpath.name:
+                            if rkname in roofline_seen and roofline_seen[rkname] != zpath.name:
                                 warnings_list.append(
-                                    f"Duplicate roofline kernel '{kname}': overwriting {roofline_seen[kname]} with {zpath.name}"
+                                    f"Duplicate roofline kernel '{rkname}': overwriting {roofline_seen[rkname]} with {zpath.name}"
                                 )
-                            roofline_seen[kname] = zpath.name
-                            z_roof_kernels.add(kname)
+                            roofline_seen[rkname] = zpath.name
+                            z_roof_kernels.add(rkname)
                         dest = roofline_dir / fname
                         dest.write_bytes(zf.read(member))
 
@@ -515,7 +561,7 @@ def _merge_bundles_impl(
                         res_list = payload
                     for row in res_list:
                         kname = str(row.get("kernel", ""))
-                        if not kname:
+                        if not kname or kname in ignored_kernels:
                             continue
                         if kname in lib_results_by_kernel and lib_sources[kname] != zpath.name:
                             warnings_list.append(
@@ -737,6 +783,11 @@ def _merge_bundles_impl(
         f"Output dir:        {out_dir}",
         f"Log file:          {logger.log_path}",
         f"Template schema:   v{template_version}",
+        *(
+            [f"Ignored kernels:   {', '.join(sorted(ignored_kernels))} ({len(ignored_kernels)})"]
+            if ignored_kernels
+            else []
+        ),
         "",
         f"Zip bundles merged ({len(zips)}):",
         *zip_summaries,
@@ -973,6 +1024,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--out-dir",
         default="results/merged_all",
         help="Output directory for merged DBs, roofline files, lib_compare JSON/CSV, and plots (default: results/merged_all)",
+    )
+    p.add_argument(
+        "--ignore",
+        nargs="+",
+        action="extend",
+        default=[],
+        metavar="KERNEL",
+        help="Kernel name(s) to exclude from merged DBs, roofline, lib_compare, and plots "
+        "(space- or comma-separated; repeatable).",
+    )
+    p.add_argument(
+        "--ignore-file",
+        default=None,
+        help="Optional text file listing kernels to ignore (one per line, '#' comments allowed).",
     )
     p.add_argument(
         "--include-ncu-repz",
