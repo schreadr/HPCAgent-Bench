@@ -2064,7 +2064,8 @@ int run_particle_drift_kick_impl(T* x, T* y, T* z,
 }
 
 // ============================================================================
-// 17 & 18. STENCIL_3D & STENCIL_4D (Micikevicius 2.5D __shared__ Halo CUDA C++)
+// 17 & 18. STENCIL_3D & STENCIL_4D (Modern 2.5D L1-Streaming CUDA C++:
+//          barrier-free register sliding window + interior fast path + __stcs)
 // ============================================================================
 
 __device__ __forceinline__ int clamp_i(int v, int hi) {
@@ -2072,92 +2073,103 @@ __device__ __forceinline__ int clamp_i(int v, int hi) {
 }
 
 template <typename T, int R, int TILE_J, int TILE_K, int CI>
-__global__ void stencil_25d_smem_kernel(const T* __restrict__ in_ptr,
-                                        T* __restrict__ out_ptr,
-                                        const T* __restrict__ w_ptr,
-                                        int N, int B, int nb_i,
-                                        int64_t sb0, int64_t si0, int64_t si1, int64_t si2,
-                                        int64_t ob0, int64_t oi0, int64_t oi1, int64_t oi2) {
-    __shared__ T smem[TILE_J + 2 * R][TILE_K + 2 * R];
+__global__ void stencil_25d_l1_kernel(const T* __restrict__ in_ptr,
+                                      T* __restrict__ out_ptr,
+                                      const T* __restrict__ w_ptr,
+                                      int N, int B, int nb_i,
+                                      int64_t sb0, int64_t si0, int64_t si1, int64_t si2,
+                                      int64_t ob0, int64_t oi0, int64_t oi1, int64_t oi2) {
+    const int k = blockIdx.x * TILE_K + threadIdx.x;
+    const int j = blockIdx.y * TILE_J + threadIdx.y;
+    if (j >= N || k >= N) return;
 
-    const int tx = threadIdx.x;  // k local [0, TILE_K)
-    const int ty = threadIdx.y;  // j local [0, TILE_J)
-    const int k_base = blockIdx.x * TILE_K;
-    const int j_base = blockIdx.y * TILE_J;
     const int bi = blockIdx.z;
     const int b = (B > 1) ? (bi / nb_i) : 0;
     const int i_blk = (B > 1) ? (bi % nb_i) : bi;
 
-    const int k = k_base + tx;
-    const int j = j_base + ty;
     const int n1 = N - 1;
-    const int jc = clamp_i(j, n1);
-    const int kc = clamp_i(k, n1);
-
     const T* in_b = in_ptr + (int64_t)b * sb0;
     T* out_b = out_ptr + (int64_t)b * ob0;
 
     const int i_start = i_blk * CI;
     const int i_end = (i_start + CI < N) ? (i_start + CI) : N;
 
-    T w_c = __ldg(w_ptr + R);
+    const T w_c = __ldg(w_ptr + R);
     T w_r[R];
     #pragma unroll
     for (int r = 0; r < R; ++r) {
         w_r[r] = __ldg(w_ptr + r);
     }
 
-    const int64_t jk_in = (int64_t)jc * si1 + (int64_t)kc * si2;
+    const int64_t j_in = (int64_t)j * si1;
+    const int64_t k_in = (int64_t)k * si2;
+    const int64_t jk_in = j_in + k_in;
     const int64_t jk_out = (int64_t)j * oi1 + (int64_t)k * oi2;
-    const bool valid_jk = (j < N) && (k < N);
+    const T* in_jk = in_b + jk_in;
+    T* out_jk = out_b + jk_out;
 
     // Preload 2*R i-planes into register sliding window: reg[0..2R-1] = i_start-R .. i_start+R-1
     T reg[2 * R + 1];
     #pragma unroll
     for (int p = 0; p < 2 * R; ++p) {
         int ii = clamp_i(i_start - R + p, n1);
-        reg[p] = __ldg(in_b + (int64_t)ii * si0 + jk_in);
+        reg[p] = __ldg(in_jk + (int64_t)ii * si0);
     }
 
-    for (int i = i_start; i < i_end; ++i) {
-        // Load leading i+R plane into register window
-        int i_lead = clamp_i(i + R, n1);
-        reg[2 * R] = __ldg(in_b + (int64_t)i_lead * si0 + jk_in);
+    const bool interior_jk = (j >= R) && (j + R < N) && (k >= R) && (k + R < N);
 
-        // Populate current i-slice into __shared__ memory (center + 4 star-halo strips)
-        smem[ty + R][tx + R] = reg[R];
-        const int64_t i_off = (int64_t)i * si0;
-        if (ty < R) {
-            int jm = clamp_i(j_base + ty - R, n1);
-            int jp = clamp_i(j_base + TILE_J + ty, n1);
-            smem[ty][tx + R] = __ldg(in_b + i_off + (int64_t)jm * si1 + (int64_t)kc * si2);
-            smem[ty + TILE_J + R][tx + R] = __ldg(in_b + i_off + (int64_t)jp * si1 + (int64_t)kc * si2);
-        }
-        if (tx < R) {
-            int km = clamp_i(k_base + tx - R, n1);
-            int kp = clamp_i(k_base + TILE_K + tx, n1);
-            smem[ty + R][tx] = __ldg(in_b + i_off + (int64_t)jc * si1 + (int64_t)km * si2);
-            smem[ty + R][tx + TILE_K + R] = __ldg(in_b + i_off + (int64_t)jc * si1 + (int64_t)kp * si2);
-        }
-        __syncthreads();
+    if (interior_jk) {
+        // Interior fast path: zero j/k clamping, zero __shared__, zero __syncthreads()
+        for (int i = i_start; i < i_end; ++i) {
+            int i_lead = (i + R < N) ? (i + R) : n1;
+            reg[2 * R] = __ldg(in_jk + (int64_t)i_lead * si0);
 
-        if (valid_jk) {
+            const T* cur = in_jk + (int64_t)i * si0;
             T acc = w_c * reg[R];
             #pragma unroll
             for (int r = 1; r <= R; ++r) {
                 T s = (reg[R - r] + reg[R + r]
-                       + smem[ty + R - r][tx + R] + smem[ty + R + r][tx + R]
-                       + smem[ty + R][tx + R - r] + smem[ty + R][tx + R + r]);
+                       + __ldg(cur - (int64_t)r * si1) + __ldg(cur + (int64_t)r * si1)
+                       + __ldg(cur - (int64_t)r * si2) + __ldg(cur + (int64_t)r * si2));
                 acc += w_r[r - 1] * s;
             }
-            out_b[(int64_t)i * oi0 + jk_out] = acc;
-        }
-        __syncthreads();
+            __stcs(out_jk + (int64_t)i * oi0, acc);
 
-        // Advance sliding window by 1 plane in registers
+            #pragma unroll
+            for (int p = 0; p < 2 * R; ++p) {
+                reg[p] = reg[p + 1];
+            }
+        }
+    } else {
+        // Boundary path: precompute clamped j/k neighbor offsets once outside the i-loop
+        int64_t jm_off[R], jp_off[R], km_off[R], kp_off[R];
         #pragma unroll
-        for (int p = 0; p < 2 * R; ++p) {
-            reg[p] = reg[p + 1];
+        for (int r = 1; r <= R; ++r) {
+            jm_off[r - 1] = (int64_t)clamp_i(j - r, n1) * si1 + k_in;
+            jp_off[r - 1] = (int64_t)clamp_i(j + r, n1) * si1 + k_in;
+            km_off[r - 1] = j_in + (int64_t)clamp_i(k - r, n1) * si2;
+            kp_off[r - 1] = j_in + (int64_t)clamp_i(k + r, n1) * si2;
+        }
+
+        for (int i = i_start; i < i_end; ++i) {
+            int i_lead = (i + R < N) ? (i + R) : n1;
+            reg[2 * R] = __ldg(in_jk + (int64_t)i_lead * si0);
+
+            const T* in_i = in_b + (int64_t)i * si0;
+            T acc = w_c * reg[R];
+            #pragma unroll
+            for (int r = 1; r <= R; ++r) {
+                T s = (reg[R - r] + reg[R + r]
+                       + __ldg(in_i + jm_off[r - 1]) + __ldg(in_i + jp_off[r - 1])
+                       + __ldg(in_i + km_off[r - 1]) + __ldg(in_i + kp_off[r - 1]));
+                acc += w_r[r - 1] * s;
+            }
+            __stcs(out_jk + (int64_t)i * oi0, acc);
+
+            #pragma unroll
+            for (int p = 0; p < 2 * R; ++p) {
+                reg[p] = reg[p + 1];
+            }
         }
     }
 }
@@ -2194,7 +2206,7 @@ __global__ void stencil_generic_kernel(const T* __restrict__ in_ptr,
                + __ldg(in_b + i_off + j_off + (int64_t)clamp_i(k + r, n1) * si2));
         acc += w * s;
     }
-    out_b[(int64_t)i * oi0 + (int64_t)j * oi1 + (int64_t)k * oi2] = acc;
+    __stcs(out_b + (int64_t)i * oi0 + (int64_t)j * oi1 + (int64_t)k * oi2, acc);
 }
 
 template <typename T>
@@ -2204,27 +2216,33 @@ int run_stencil_nd_impl(const T* in_ptr, T* out_ptr, const T* w_ptr,
                         int64_t ob0, int64_t oi0, int64_t oi1, int64_t oi2,
                         cudaStream_t stream) {
     if (B <= 0 || N <= 0) return 0;
-    constexpr int TILE_J = 8;
-    constexpr int TILE_K = 32;
+    constexpr int TILE_J = 4;
+    constexpr int TILE_K = 64;
     constexpr int CI = 32;
     int nb_i = (N + CI - 1) / CI;
     dim3 block(TILE_K, TILE_J);
     dim3 grid((N + TILE_K - 1) / TILE_K, (N + TILE_J - 1) / TILE_J, B * nb_i);
 
     if (R == 1) {
-        stencil_25d_smem_kernel<T, 1, TILE_J, TILE_K, CI><<<grid, block, 0, stream>>>(
+        stencil_25d_l1_kernel<T, 1, TILE_J, TILE_K, CI><<<grid, block, 0, stream>>>(
             in_ptr, out_ptr, w_ptr, N, B, nb_i, sb0, si0, si1, si2, ob0, oi0, oi1, oi2);
     } else if (R == 2) {
-        stencil_25d_smem_kernel<T, 2, TILE_J, TILE_K, CI><<<grid, block, 0, stream>>>(
+        stencil_25d_l1_kernel<T, 2, TILE_J, TILE_K, CI><<<grid, block, 0, stream>>>(
             in_ptr, out_ptr, w_ptr, N, B, nb_i, sb0, si0, si1, si2, ob0, oi0, oi1, oi2);
     } else if (R == 3) {
-        stencil_25d_smem_kernel<T, 3, TILE_J, TILE_K, CI><<<grid, block, 0, stream>>>(
+        stencil_25d_l1_kernel<T, 3, TILE_J, TILE_K, CI><<<grid, block, 0, stream>>>(
             in_ptr, out_ptr, w_ptr, N, B, nb_i, sb0, si0, si1, si2, ob0, oi0, oi1, oi2);
     } else if (R == 4) {
-        stencil_25d_smem_kernel<T, 4, TILE_J, TILE_K, CI><<<grid, block, 0, stream>>>(
+        stencil_25d_l1_kernel<T, 4, TILE_J, TILE_K, CI><<<grid, block, 0, stream>>>(
+            in_ptr, out_ptr, w_ptr, N, B, nb_i, sb0, si0, si1, si2, ob0, oi0, oi1, oi2);
+    } else if (R == 5) {
+        stencil_25d_l1_kernel<T, 5, TILE_J, TILE_K, CI><<<grid, block, 0, stream>>>(
+            in_ptr, out_ptr, w_ptr, N, B, nb_i, sb0, si0, si1, si2, ob0, oi0, oi1, oi2);
+    } else if (R == 6) {
+        stencil_25d_l1_kernel<T, 6, TILE_J, TILE_K, CI><<<grid, block, 0, stream>>>(
             in_ptr, out_ptr, w_ptr, N, B, nb_i, sb0, si0, si1, si2, ob0, oi0, oi1, oi2);
     } else {
-        dim3 gb((N + 31) / 32, (N + 7) / 8, B * N);
+        dim3 gb((N + 63) / 64, (N + 3) / 4, B * N);
         stencil_generic_kernel<T><<<gb, block, 0, stream>>>(
             in_ptr, out_ptr, w_ptr, N, B, R, sb0, si0, si1, si2, ob0, oi0, oi1, oi2);
     }
@@ -2233,100 +2251,105 @@ int run_stencil_nd_impl(const T* in_ptr, T* out_ptr, const T* w_ptr,
 }
 
 // ============================================================================
-// 19. VECTOR_STENCIL_4D (NDHWC Micikevicius 2.5D __shared__ Halo CUDA C++)
+// 19. VECTOR_STENCIL_4D (Modern NDHWC 2.5D L1-Streaming CUDA C++:
+//     flat coalesced (k,c) axis + register sliding window + interior fast path)
 // ============================================================================
 
-template <typename T, int R, int TILE_J, int TILE_K, int TILE_C, int CI>
-__global__ void vector_stencil_25d_smem_kernel(const T* __restrict__ in_ptr,
-                                               T* __restrict__ out_ptr,
-                                               const T* __restrict__ w_ptr,
-                                               int N, int B, int nb_c,
-                                               int64_t si0, int64_t si1, int64_t si2, int64_t si3,
-                                               int64_t so0, int64_t so1, int64_t so2, int64_t so3) {
-    __shared__ T smem[TILE_J + 2 * R][TILE_K + 2 * R][TILE_C];
+template <typename T, int R, int TILE_J, int TILE_KC, int CI>
+__global__ void vector_stencil_25d_l1_kernel(const T* __restrict__ in_ptr,
+                                             T* __restrict__ out_ptr,
+                                             const T* __restrict__ w_ptr,
+                                             int N, int B, int64_t total_kc,
+                                             int64_t si0, int64_t si1, int64_t si2, int64_t si3,
+                                             int64_t so0, int64_t so1, int64_t so2, int64_t so3) {
+    const int64_t kc = (int64_t)blockIdx.x * TILE_KC + threadIdx.x;
+    const int j = blockIdx.y * TILE_J + threadIdx.y;
+    if (kc >= total_kc || j >= N) return;
 
-    const int tid = threadIdx.x;  // [0, TILE_J * TILE_K * TILE_C)
-    const int tc = tid % TILE_C;
-    const int tmp = tid / TILE_C;
-    const int tk = tmp % TILE_K;
-    const int tj = tmp / TILE_K;
-
-    const int k_blk = blockIdx.x / nb_c;
-    const int c_blk = blockIdx.x % nb_c;
-    const int j_base = blockIdx.y * TILE_J;
-    const int k_base = k_blk * TILE_K;
-    const int c_base = c_blk * TILE_C;
-
-    const int j = j_base + tj;
-    const int k = k_base + tk;
-    const int c = c_base + tc;
-
+    const int k = (int)(kc / B);
+    const int c = (int)(kc % B);
     const int n1 = N - 1;
-    const int b1 = B - 1;
-    const int jc = clamp_i(j, n1);
-    const int kc = clamp_i(k, n1);
-    const int cc = clamp_i(c, b1);
 
     const int i_start = blockIdx.z * CI;
     const int i_end = (i_start + CI < N) ? (i_start + CI) : N;
 
-    T w_c = __ldg(w_ptr + R);
+    const T w_c = __ldg(w_ptr + R);
     T w_r[R];
     #pragma unroll
     for (int r = 0; r < R; ++r) {
         w_r[r] = __ldg(w_ptr + r);
     }
 
-    const int64_t c_in = (int64_t)cc * si3;
-    const int64_t jkc_in = (int64_t)jc * si1 + (int64_t)kc * si2 + c_in;
+    const int64_t j_in = (int64_t)j * si1;
+    const int64_t k_in = (int64_t)k * si2;
+    const int64_t c_in = (int64_t)c * si3;
+    const int64_t jkc_in = j_in + k_in + c_in;
     const int64_t jkc_out = (int64_t)j * so1 + (int64_t)k * so2 + (int64_t)c * so3;
-    const bool valid = (j < N) && (k < N) && (c < B);
+    const T* in_jkc = in_ptr + jkc_in;
+    T* out_jkc = out_ptr + jkc_out;
 
+    // Preload 2*R i-planes into register sliding window
     T reg[2 * R + 1];
     #pragma unroll
     for (int p = 0; p < 2 * R; ++p) {
         int ii = clamp_i(i_start - R + p, n1);
-        reg[p] = __ldg(in_ptr + (int64_t)ii * si0 + jkc_in);
+        reg[p] = __ldg(in_jkc + (int64_t)ii * si0);
     }
 
-    for (int i = i_start; i < i_end; ++i) {
-        int i_lead = clamp_i(i + R, n1);
-        reg[2 * R] = __ldg(in_ptr + (int64_t)i_lead * si0 + jkc_in);
+    const bool interior_jk = (j >= R) && (j + R < N) && (k >= R) && (k + R < N);
 
-        smem[tj + R][tk + R][tc] = reg[R];
-        const int64_t i_off = (int64_t)i * si0;
-        #pragma unroll
-        for (int h = tj; h < R; h += TILE_J) {
-            int jm = clamp_i(j_base + h - R, n1);
-            int jp = clamp_i(j_base + TILE_J + h, n1);
-            smem[h][tk + R][tc] = __ldg(in_ptr + i_off + (int64_t)jm * si1 + (int64_t)kc * si2 + c_in);
-            smem[h + TILE_J + R][tk + R][tc] = __ldg(in_ptr + i_off + (int64_t)jp * si1 + (int64_t)kc * si2 + c_in);
-        }
-        #pragma unroll
-        for (int h = tk; h < R; h += TILE_K) {
-            int km = clamp_i(k_base + h - R, n1);
-            int kp = clamp_i(k_base + TILE_K + h, n1);
-            smem[tj + R][h][tc] = __ldg(in_ptr + i_off + (int64_t)jc * si1 + (int64_t)km * si2 + c_in);
-            smem[tj + R][h + TILE_K + R][tc] = __ldg(in_ptr + i_off + (int64_t)jc * si1 + (int64_t)kp * si2 + c_in);
-        }
-        __syncthreads();
+    if (interior_jk) {
+        for (int i = i_start; i < i_end; ++i) {
+            int i_lead = (i + R < N) ? (i + R) : n1;
+            reg[2 * R] = __ldg(in_jkc + (int64_t)i_lead * si0);
 
-        if (valid) {
+            const T* cur = in_jkc + (int64_t)i * si0;
             T acc = w_c * reg[R];
             #pragma unroll
             for (int r = 1; r <= R; ++r) {
                 T s = (reg[R - r] + reg[R + r]
-                       + smem[tj + R - r][tk + R][tc] + smem[tj + R + r][tk + R][tc]
-                       + smem[tj + R][tk + R - r][tc] + smem[tj + R][tk + R + r][tc]);
+                       + __ldg(cur - (int64_t)r * si1) + __ldg(cur + (int64_t)r * si1)
+                       + __ldg(cur - (int64_t)r * si2) + __ldg(cur + (int64_t)r * si2));
                 acc += w_r[r - 1] * s;
             }
-            out_ptr[(int64_t)i * so0 + jkc_out] = acc;
-        }
-        __syncthreads();
+            __stcs(out_jkc + (int64_t)i * so0, acc);
 
+            #pragma unroll
+            for (int p = 0; p < 2 * R; ++p) {
+                reg[p] = reg[p + 1];
+            }
+        }
+    } else {
+        int64_t jm_off[R], jp_off[R], km_off[R], kp_off[R];
+        const int64_t kc_in = k_in + c_in;
+        const int64_t jc_in = j_in + c_in;
         #pragma unroll
-        for (int p = 0; p < 2 * R; ++p) {
-            reg[p] = reg[p + 1];
+        for (int r = 1; r <= R; ++r) {
+            jm_off[r - 1] = (int64_t)clamp_i(j - r, n1) * si1 + kc_in;
+            jp_off[r - 1] = (int64_t)clamp_i(j + r, n1) * si1 + kc_in;
+            km_off[r - 1] = jc_in + (int64_t)clamp_i(k - r, n1) * si2;
+            kp_off[r - 1] = jc_in + (int64_t)clamp_i(k + r, n1) * si2;
+        }
+
+        for (int i = i_start; i < i_end; ++i) {
+            int i_lead = (i + R < N) ? (i + R) : n1;
+            reg[2 * R] = __ldg(in_jkc + (int64_t)i_lead * si0);
+
+            const T* in_i = in_ptr + (int64_t)i * si0;
+            T acc = w_c * reg[R];
+            #pragma unroll
+            for (int r = 1; r <= R; ++r) {
+                T s = (reg[R - r] + reg[R + r]
+                       + __ldg(in_i + jm_off[r - 1]) + __ldg(in_i + jp_off[r - 1])
+                       + __ldg(in_i + km_off[r - 1]) + __ldg(in_i + kp_off[r - 1]));
+                acc += w_r[r - 1] * s;
+            }
+            __stcs(out_jkc + (int64_t)i * so0, acc);
+
+            #pragma unroll
+            for (int p = 0; p < 2 * R; ++p) {
+                reg[p] = reg[p + 1];
+            }
         }
     }
 }
@@ -2365,7 +2388,7 @@ __global__ void vector_stencil_generic_kernel(const T* __restrict__ in_ptr,
                + __ldg(in_ptr + i_off + j_off + (int64_t)clamp_i(k + r, n1) * si2 + c_off));
         acc += w * s;
     }
-    out_ptr[(int64_t)i * so0 + (int64_t)j * so1 + (int64_t)k * so2 + (int64_t)c * so3] = acc;
+    __stcs(out_ptr + (int64_t)i * so0 + (int64_t)j * so1 + (int64_t)k * so2 + (int64_t)c * so3, acc);
 }
 
 template <typename T, int R>
@@ -2374,26 +2397,16 @@ void launch_vec_stencil_r(const T* in_ptr, T* out_ptr, const T* w_ptr,
                           int64_t si0, int64_t si1, int64_t si2, int64_t si3,
                           int64_t so0, int64_t so1, int64_t so2, int64_t so3,
                           cudaStream_t stream) {
+    constexpr int TILE_KC = 128;
+    constexpr int TILE_J = 2;
     constexpr int CI = 32;
-    if (B <= 4) {
-        constexpr int TJ = 8, TK = 8, TC = 4;
-        int nb_c = (B + TC - 1) / TC;
-        dim3 grid(((N + TK - 1) / TK) * nb_c, (N + TJ - 1) / TJ, (N + CI - 1) / CI);
-        vector_stencil_25d_smem_kernel<T, R, TJ, TK, TC, CI><<<grid, TJ * TK * TC, 0, stream>>>(
-            in_ptr, out_ptr, w_ptr, N, B, nb_c, si0, si1, si2, si3, so0, so1, so2, so3);
-    } else if (B <= 16) {
-        constexpr int TJ = 4, TK = 4, TC = 16;
-        int nb_c = (B + TC - 1) / TC;
-        dim3 grid(((N + TK - 1) / TK) * nb_c, (N + TJ - 1) / TJ, (N + CI - 1) / CI);
-        vector_stencil_25d_smem_kernel<T, R, TJ, TK, TC, CI><<<grid, TJ * TK * TC, 0, stream>>>(
-            in_ptr, out_ptr, w_ptr, N, B, nb_c, si0, si1, si2, si3, so0, so1, so2, so3);
-    } else {
-        constexpr int TJ = 4, TK = 2, TC = 32;
-        int nb_c = (B + TC - 1) / TC;
-        dim3 grid(((N + TK - 1) / TK) * nb_c, (N + TJ - 1) / TJ, (N + CI - 1) / CI);
-        vector_stencil_25d_smem_kernel<T, R, TJ, TK, TC, CI><<<grid, TJ * TK * TC, 0, stream>>>(
-            in_ptr, out_ptr, w_ptr, N, B, nb_c, si0, si1, si2, si3, so0, so1, so2, so3);
-    }
+    int64_t total_kc = (int64_t)N * B;
+    dim3 block(TILE_KC, TILE_J);
+    dim3 grid((unsigned int)((total_kc + TILE_KC - 1) / TILE_KC),
+              (unsigned int)((N + TILE_J - 1) / TILE_J),
+              (unsigned int)((N + CI - 1) / CI));
+    vector_stencil_25d_l1_kernel<T, R, TILE_J, TILE_KC, CI><<<grid, block, 0, stream>>>(
+        in_ptr, out_ptr, w_ptr, N, B, total_kc, si0, si1, si2, si3, so0, so1, so2, so3);
 }
 
 template <typename T>
@@ -2411,6 +2424,10 @@ int run_vector_stencil_4d_impl(const T* in_ptr, T* out_ptr, const T* w_ptr,
         launch_vec_stencil_r<T, 3>(in_ptr, out_ptr, w_ptr, N, B, si0, si1, si2, si3, so0, so1, so2, so3, stream);
     } else if (R == 4) {
         launch_vec_stencil_r<T, 4>(in_ptr, out_ptr, w_ptr, N, B, si0, si1, si2, si3, so0, so1, so2, so3, stream);
+    } else if (R == 5) {
+        launch_vec_stencil_r<T, 5>(in_ptr, out_ptr, w_ptr, N, B, si0, si1, si2, si3, so0, so1, so2, so3, stream);
+    } else if (R == 6) {
+        launch_vec_stencil_r<T, 6>(in_ptr, out_ptr, w_ptr, N, B, si0, si1, si2, si3, so0, so1, so2, so3, stream);
     } else {
         int64_t total = (int64_t)N * N * N * B;
         int grid = (int)((total + 255) / 256);
@@ -2468,8 +2485,8 @@ __global__ void icon_gather_cuda_kernel(const T* __restrict__ A,
                 sum += cf[n] * __ldg(A + a_off[n] + ak);
                 sum_semi += cf[n] * __ldg(A + semi_off[n] + ak);
             }
-            out_base[(int64_t)k * s_out_k] = sum;
-            semi_base[(int64_t)k * s_semi_k] = sum_semi;
+            __stcs(out_base + (int64_t)k * s_out_k, sum);
+            __stcs(semi_base + (int64_t)k * s_semi_k, sum_semi);
         }
     } else {
         T* out_base = out + (int64_t)b * s_out_b + (int64_t)c * s_out_c;
@@ -2485,8 +2502,8 @@ __global__ void icon_gather_cuda_kernel(const T* __restrict__ A,
                 sum += cfn * __ldg(A + blk * s_A_b + ak + idx * s_A_c);
                 sum_semi += cfn * __ldg(A + ak + idx * s_A_c);
             }
-            out_base[(int64_t)k * s_out_k] = sum;
-            semi_base[(int64_t)k * s_semi_k] = sum_semi;
+            __stcs(out_base + (int64_t)k * s_out_k, sum);
+            __stcs(semi_base + (int64_t)k * s_semi_k, sum_semi);
         }
     }
 }
@@ -2517,31 +2534,8 @@ int run_icon_gather_impl(const T* A, const IdxT* nbr_idx, const IdxT* nbr_blk,
 }
 
 // ============================================================================
-// 21. ICON_SCATTER (ICON CUDA C++: vertical k-fusion + warp-aggregated atomics)
+// 21. ICON_SCATTER (ICON CUDA C++: vertical k-fusion + direct RED.ADD atomics)
 // ============================================================================
-
-template <typename T>
-__device__ __forceinline__ void warp_agg_atomic_add(T* __restrict__ ptr,
-                                                    int64_t off,
-                                                    T val,
-                                                    bool active) {
-    unsigned active_mask = __ballot_sync(0xffffffffu, active);
-    if (!active) return;
-    unsigned peer_mask = __match_any_sync(active_mask, off);
-    int lane = threadIdx.x & 31;
-    int leader = __ffs(peer_mask) - 1;
-    T sum = val;
-    unsigned rem = peer_mask & ~(1u << leader);
-    while (rem) {
-        int src = __ffs(rem) - 1;
-        T v = __shfl_sync(peer_mask, val, src);
-        if (lane == leader) sum += v;
-        rem &= (rem - 1);
-    }
-    if (lane == leader) {
-        atomicAdd(ptr + off, sum);
-    }
-}
 
 template <typename T, typename IdxT>
 __global__ void icon_scatter_cuda_kernel(const T* __restrict__ val,
@@ -2561,49 +2555,40 @@ __global__ void icon_scatter_cuda_kernel(const T* __restrict__ val,
     int k_end = (k_start + chunk_k < nlev) ? (k_start + chunk_k) : nlev;
     int c = blockIdx.y * blockDim.x + threadIdx.x;
     int b = blockIdx.z;
-    bool active = (c < nproma) && (b < nblks);
+    if (c >= nproma || b >= nblks) return;
 
     constexpr int MAX_REG_NBR = 8;
-    const T* val_base = val + (int64_t)b * s_val_b + (int64_t)(active ? c : 0) * s_val_c;
+    const T* val_base = val + (int64_t)b * s_val_b + (int64_t)c * s_val_c;
 
     if (nnbr <= MAX_REG_NBR) {
-        int64_t out_off[MAX_REG_NBR];
-        int64_t semi_off[MAX_REG_NBR];
+        T* out_ptrs[MAX_REG_NBR];
+        T* semi_ptrs[MAX_REG_NBR];
         for (int n = 0; n < nnbr; ++n) {
-            if (active) {
-                int64_t idx = static_cast<int64_t>(__ldg(nbr_idx + (int64_t)n * s_ni_n + (int64_t)b * s_ni_b + (int64_t)c * s_ni_c));
-                int64_t blk = static_cast<int64_t>(__ldg(nbr_blk + (int64_t)n * s_nb_n + (int64_t)b * s_nb_b + (int64_t)c * s_nb_c));
-                out_off[n] = blk * s_out_b + idx * s_out_c;
-                semi_off[n] = idx * s_semi_c;
-            } else {
-                out_off[n] = 0;
-                semi_off[n] = 0;
-            }
+            int64_t idx = static_cast<int64_t>(__ldg(nbr_idx + (int64_t)n * s_ni_n + (int64_t)b * s_ni_b + (int64_t)c * s_ni_c));
+            int64_t blk = static_cast<int64_t>(__ldg(nbr_blk + (int64_t)n * s_nb_n + (int64_t)b * s_nb_b + (int64_t)c * s_nb_c));
+            out_ptrs[n] = out + blk * s_out_b + idx * s_out_c;
+            semi_ptrs[n] = out_semi + idx * s_semi_c;
         }
         for (int k = k_start; k < k_end; ++k) {
-            T v = active ? __ldg(val_base + (int64_t)k * s_val_k) : T(0);
+            // Cache-streaming load for val so L2 stays free for atomic destination lines
+            T v = __ldcs(val_base + (int64_t)k * s_val_k);
             int64_t ok = (int64_t)k * s_out_k;
             int64_t sk = (int64_t)k * s_semi_k;
             for (int n = 0; n < nnbr; ++n) {
-                warp_agg_atomic_add<T>(out, out_off[n] + ok, v, active);
-                warp_agg_atomic_add<T>(out_semi, semi_off[n] + sk, v, active);
+                atomicAdd(out_ptrs[n] + ok, v);
+                atomicAdd(semi_ptrs[n] + sk, v);
             }
         }
     } else {
         for (int k = k_start; k < k_end; ++k) {
-            T v = active ? __ldg(val_base + (int64_t)k * s_val_k) : T(0);
+            T v = __ldcs(val_base + (int64_t)k * s_val_k);
             int64_t ok = (int64_t)k * s_out_k;
             int64_t sk = (int64_t)k * s_semi_k;
             for (int n = 0; n < nnbr; ++n) {
-                int64_t o_off = 0, s_off = 0;
-                if (active) {
-                    int64_t idx = static_cast<int64_t>(__ldg(nbr_idx + (int64_t)n * s_ni_n + (int64_t)b * s_ni_b + (int64_t)c * s_ni_c));
-                    int64_t blk = static_cast<int64_t>(__ldg(nbr_blk + (int64_t)n * s_nb_n + (int64_t)b * s_nb_b + (int64_t)c * s_nb_c));
-                    o_off = blk * s_out_b + ok + idx * s_out_c;
-                    s_off = sk + idx * s_semi_c;
-                }
-                warp_agg_atomic_add<T>(out, o_off, v, active);
-                warp_agg_atomic_add<T>(out_semi, s_off, v, active);
+                int64_t idx = static_cast<int64_t>(__ldg(nbr_idx + (int64_t)n * s_ni_n + (int64_t)b * s_ni_b + (int64_t)c * s_ni_c));
+                int64_t blk = static_cast<int64_t>(__ldg(nbr_blk + (int64_t)n * s_nb_n + (int64_t)b * s_nb_b + (int64_t)c * s_nb_c));
+                atomicAdd(out + blk * s_out_b + ok + idx * s_out_c, v);
+                atomicAdd(out_semi + sk + idx * s_semi_c, v);
             }
         }
     }
@@ -2712,7 +2697,7 @@ __global__ void icon_edge_grad_w_cuda_kernel(const T* __restrict__ w,
         T zvw1 = __ldg(v1_base + k64 * st.s_zw_k);
         T vn = __ldg(vn_base + k64 * st.s_vn_k);
         T zvt = __ldg(zt_base + k64 * st.s_zt_k);
-        out_base[k64 * st.s_out_k] = vn * idl * (w0 - w1) + zvt * ipr_tng * (zvw0 - zvw1);
+        __stcs(out_base + k64 * st.s_out_k, vn * idl * (w0 - w1) + zvt * ipr_tng * (zvw0 - zvw1));
     }
 }
 
