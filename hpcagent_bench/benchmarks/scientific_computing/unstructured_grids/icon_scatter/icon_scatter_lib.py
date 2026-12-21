@@ -1,6 +1,6 @@
 # Copyright 2026 ETH Zurich and the HPCAgent-Bench authors.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Library reference for icon_scatter: ICON CUDA C++ vertical k-fusion + warp-aggregated atomics."""
+"""Library reference for icon_scatter: ICON CUDA C++ vertical k-fusion + direct hardware RED.ADD atomics."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from lib_references.cuda_binding import check_rc, get_cuda_lib
 
 LIB_META = {
     "library": "CUDA C++ (ICON Scatter)",
-    "api": "Vertical k-fusion + __match_any_sync warp-aggregated atomicAdd",
+    "api": "Vertical k-fusion + direct hardware RED.ADD atomics + __ldcs",
     "fairness": "exact",
     "caveat": "",
     "upstream_alt": "icon4py / GT4Py / PyG torch-scatter / CuPy scatter_add",
