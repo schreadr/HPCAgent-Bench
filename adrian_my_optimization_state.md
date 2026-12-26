@@ -37,24 +37,24 @@ Tracks the finalized optimization snapshot, algorithmic transformations (NumPy/N
 *†`smith_waterman` (`23.06 ms`) and `needleman_wunsch` (`23.07 ms`) reflect the `64×64` `__shared__` + Blackwell DPX kernel.*
 *`gaussian` history: Iter 1 `45.4 ms` → v2 `301.50 ms` (`144011`, `_panel_diag_inv` register spill) → v2.1 blocked-32 `26.55 ms` (`160542`).*
 
-### Triton Optimization Taxonomy Classification (True Vendor Libs + Roofline)
+### Triton Optimization Taxonomy Classification (3-Axis, True Vendor Libs + Roofline)
 
-Multi-label classification based on alignment with Triton's block-SPMD abstraction (full definitions and verified literature in [`adrian_triton_taxonomy.md`](adrian_triton_taxonomy.md)). Custom CUDA baselines are dropped from the general library comparison (only `smith_waterman` and optionally `triangle_count` are noted as targeted abstraction-gap case studies); `bfs` is flagged **`WA-Setup` (Work-Avoidant / Unsuitable Setup)** because skipping `99.86%` of the dense matrix collapses GPU work to `51.6 µs`.
+Orthogonal 3-axis classification (**Axis 1:** Suitability Tier / `WA-Setup`; **Axis 2:** Transform Families `{Algo, Dataflow, Sched, Layout, Arith/Prec}`; **Axis 3:** Missing Triton Abstraction `{SMEM, Warp/ISA, Sync, Launch}`) with literature-backed decision rules in [`triton_optimization_taxonomy.md`](triton_optimization_taxonomy.md). Custom CUDA baselines are dropped from the main library column (kept only selectively as diagnostic probes); `bfs` is flagged **`WA-Setup`** because skipping `99.86%` of the dense matrix collapses GPU work to `51.6 µs`.
 
-| Kernel | Overall Tier | Applied Transform Labels (Tiers 1–2) | Ceiling / Setup Label(s) | True Vendor Lib (`Lib=1`) | Roofline (Emp / Alg) | Concrete Kernel Paper(s) |
-| :--- | :---: | :--- | :--- | :---: | :---: | :--- |
-| `reduce_2d` | **Tier 1** | `T1-Dataflow` | — | **CUB** (`0.96×`) | `96.6% / 92.3%` | Harris '07; Ryoo '08 |
-| `pagerank` | **Tier 1** | `T1-Dataflow` | — | **cuBLAS + CUB** (`0.99×`) | `96.1% / 96.0%` | Bell & Garland '08/'09 |
-| `seissol_batched_gemm` | **Tier 1** | `T1-Specialize`, `T1-Dataflow` | — | **cuBLASLt** (**`1.65×`**) | `90.0% / 87.8%` | Dorozhinskii '21 (`gemmforge`); Yang '20 |
-| `bellman_ford` | **Tier 2** | `T2-Algo`, `T1-Dataflow` | — | *None* *(Roofline floor)* | `96.5% / 75.7%` | Busato & Bombieri '16; Merrill '12 |
-| `dbcsr` | **Tier 2** | `T2-Layout`, `T2-Dataflow`, `T2-Algo` | — | **cuBLAS** (**`2.32×`**) | **`97.0% / 98.9%`** | Sivkov '19 (`LIBCUSMM`); Yang '20 |
-| `gaussian` | **Tier 2** | `T2-Algo`, `T2-Dataflow`, `T2-Sched` | *(minor `T3-SMEM` tail)* | **cuSOLVER + cuBLAS** (`0.80×`) | `39.2% / 27.2%` | Volkov & Demmel '08; Tomov '10 (MAGMA) |
-| `spgemm_hash` | **Tier 3** | `T2-Layout`, `T2-Sched`, `T2-Prec` | **`T3-SMEM`** | **cuSPARSE** (`0.78×`) | `31.7% / 3.02%` | Nagasaka '17 (`nsparse`) |
-| `sptrsv_level` | **Tier 3** | `T2-Sched`, `T2-Dataflow` | **`T3-Sync`** | **cuSPARSE** (`0.58×`) | `22.2% / 7.32%` | Naumov '11; Liu '16 (sync-free) |
-| `smith_waterman` | **Tier 3** | `T2-Algo`, `T2-Sched`, `T2-Dataflow` | **`T3-SMEM`, `T3-WarpISA`** | *None* *(CUDA+DPX probe `0.42×`)* | `18.3% / 17.2%` | Che '09 (Rodinia); Schmidt '24 (`CUDASW++4.0`) |
-| `needleman_wunsch` | **Tier 3** | `T2-Algo`, `T2-Sched`, `T2-Dataflow` | **`T3-SMEM`, `T3-WarpISA`** | *None* *(CUDA+DPX probe `0.47×`)* | `20.6% / 19.3%` | Che '09 (Rodinia); Schmidt '24 (`CUDASW++4.0`) |
-| `triangle_count` | **Tier 3** | `T2-Algo`, `T2-Prec`, `T2-Sched` | **`T3-SMEM`, `T3-WarpISA`** | *None* *(opt. CUDA probe `0.54×`)* | `65.1% / 1.57%` | Hu '18 (`TriCore`) |
-| `bfs` | **`WA-Setup`** | `T2-Algo`, `T2-Sched` | **`WA-Setup`, `T3-Launch`** | *None* *(`52 µs` GPU = 87% launch)* | `44.7% / N/A` | Beamer '12; Merrill '12; Gupta '12 |
+| Kernel | Axis 1: Tier | Axis 2: Applied Transforms | Axis 3: Ceiling | $S_{\text{opt}}$ | True Vendor Lib ($P_{\text{lib}}$) | Roofline (Emp / Alg) | Concrete Kernel Paper(s) |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :--- |
+| `reduce_2d` | **Tier 1** | `Dataflow` | — | `0.99×` | **CUB** (`0.96×`) | `96.6% / 92.3%` | Harris '07; Ryoo '08 |
+| `pagerank` | **Tier 1** | `Dataflow` | — | `1.00×` | **cuBLAS + CUB** (`0.99×`) | `96.1% / 96.0%` | Bell & Garland '08/'09 |
+| `seissol_batched_gemm` | **Tier 1** | `Layout`, `Dataflow` | — | `1.00×` | **cuBLASLt** (**`1.65×`**) | `90.0% / 87.8%` | Dorozhinskii '21 (`gemmforge`); Yang '20 |
+| `bellman_ford` | **Tier 2** | `Algo`, `Dataflow` | — | `3.18×` | *None* *(Roofline floor)* | `96.5% / 75.7%` | Busato & Bombieri '16; Merrill '12 |
+| `dbcsr` | **Tier 2** | `Layout`, `Dataflow`, `Algo` | — | `2.82×` | **cuBLAS** (**`2.32×`**) | **`97.0% / 98.9%`** | Sivkov '19 (`LIBCUSMM`); Yang '20 |
+| `gaussian` | **Tier 2** | `Algo`, `Dataflow`, `Sched` | *(minor `SMEM`)* | `81.1×` | **cuSOLVER + cuBLAS** (`0.80×`) | `39.2% / 27.2%` | Volkov & Demmel '08; Tomov '10 (MAGMA) |
+| `spgemm_hash` | **Tier 3** | `Layout`, `Sched`, `Arith/Prec` | **`SMEM`** | `8.49×` | **cuSPARSE** (`0.78×`) | `31.7% / 3.02%` | Nagasaka '17 (`nsparse`) |
+| `sptrsv_level` | **Tier 3** | `Sched`, `Dataflow` | **`Sync`** | `16.0×` | **cuSPARSE** (`0.58×`) | `22.2% / 7.32%` | Naumov '11; Liu '16 (sync-free) |
+| `smith_waterman` | **Tier 3** | `Algo`, `Sched`, `Dataflow` | **`SMEM`, `Warp/ISA`** | `100.7×` | *None* *(DPX probe `0.42×`)* | `18.3% / 17.2%` | Che '09 (Rodinia); Schmidt '24 (`CUDASW++4.0`) |
+| `needleman_wunsch` | **Tier 3** | `Algo`, `Sched`, `Dataflow` | **`SMEM`, `Warp/ISA`** | `127.8×` | *None* *(DPX probe `0.47×`)* | `20.6% / 19.3%` | Che '09 (Rodinia); Schmidt '24 (`CUDASW++4.0`) |
+| `triangle_count` | **Tier 3** | `Algo`, `Arith/Prec`, `Sched` | **`SMEM`, `Warp/ISA`** | `14.1×` | *None* *(opt. probe `0.54×`)* | `65.1% / 1.57%` | Hu '18 (`TriCore`) |
+| `bfs` | **`WA-Setup`** | `Algo`, `Sched` | **`Launch`** | `132.7×` | *None* *(`52 µs` GPU = 87% launch)* | `44.7% / N/A` | Beamer '12; Merrill '12; Gupta '12 |
 
 ---
 
