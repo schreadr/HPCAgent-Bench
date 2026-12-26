@@ -282,11 +282,3 @@ uv run hpcagent-bench plot kernel-speedups \
     --out results/plots/my_kernels_speedups_XL_fp32-if-allowed.pdf
 ```
 
-
-
-# Optimization Transform Papers
-- https://doi.org/10.1145/3570638 review paper of general optimization techqnique. general_review.pdf
-- https://openreview.net/pdf?id=99gxreT4sW optimization framework including 
-- https://doi.org/10.1145/3315508.3329973 triton paper
-- https://doi.org/10.48550/arXiv.2605.26118 actually optimized trition kernels. generally good inspiration amybe.
-- https://doi.org/10.48550/arXiv.2603.29010 same as above
