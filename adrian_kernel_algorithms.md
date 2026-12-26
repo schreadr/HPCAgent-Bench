@@ -8,7 +8,28 @@ A concise reference explaining the algorithm used in each of our 12 optimized Tr
 * **Graph Traversal:** [6. `pagerank`](#6-pagerank-graph_traversal) · [7. `bellman_ford`](#7-bellman_ford-graph_traversal) · [8. `bfs`](#8-bfs-graph_traversal) · [9. `triangle_count`](#9-triangle_count-graph_traversal)
 * **Sparse Linear Algebra:** [10. `sptrsv_level`](#10-sptrsv_level-sparse_linear_algebra) · [11. `dbcsr`](#11-dbcsr-sparse_linear_algebra) · [12. `spgemm_hash`](#12-spgemm_hash-sparse_linear_algebra)
 
-*(See [`kernel_results_table.md`](kernel_results_table.md) for current performance/roofline comparisons and [`my_optimizations.md`](my_optimizations.md) for the full optimization log.)*
+*(See [`adrian_triton_taxonomy.md`](adrian_triton_taxonomy.md) for the full Triton optimization taxonomy and verified literature, [`adrian_my_optimization_state.md`](adrian_my_optimization_state.md) for current performance/roofline comparisons, and [`adrian_my_optimizations.md`](adrian_my_optimizations.md) for the full iteration log.)*
+
+---
+
+## Taxonomy & Optimization Summary (12 Kernels)
+
+Multi-label classification by alignment with Triton's block-SPMD abstraction (detailed definitions in [`adrian_triton_taxonomy.md`](adrian_triton_taxonomy.md)). Custom CUDA baselines are excluded from the main library column (kept only selectively as targeted probes); `bfs` is marked **`WA-Setup`** because extreme work avoidance (`99.86%` skipped) collapses GPU work to `51.6 µs`.
+
+| Kernel | Tier | Applied Transform Labels | Ceiling / Setup Label(s) | Key Optimization & True Lib / Roofline | Concrete Paper(s) |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `reduce_2d` | **Tier 1** | `T1-Dataflow` | — | Coalesced 2D row reduction (`96.6%` Emp, `0.96×` CUB) | Harris '07; Ryoo '08 |
+| `pagerank` | **Tier 1** | `T1-Dataflow` | — | Fused 2D GEMV + pure-Triton norm (`96.1%` Emp, `0.99×` cuBLAS) | Bell & Garland '08/'09 |
+| `seissol_batched_gemm` | **Tier 1** | `T1-Specialize`, `T1-Dataflow` | — | Flattened tall-skinny fused GEMM (`90.0%` Emp, **`1.65×` cuBLASLt**) | Dorozhinskii '21; Yang '20 |
+| `bellman_ford` | **Tier 2** | `T2-Algo`, `T1-Dataflow` | — | Active-frontier row compaction (`3.18×` vs. base, `96.5%` Emp) | Busato '16; Merrill '12 |
+| `dbcsr` | **Tier 2** | `T2-Layout`, `T2-Dataflow`, `T2-Algo` | — | BCSR×BCSC output-stationary + 1D `TILE_E=512` (`98.9%` Alg, **`2.32×` cuBLAS**) | Sivkov '19; Yang '20 |
+| `gaussian` | **Tier 2** | `T2-Algo`, `T2-Dataflow`, `T2-Sched` | *(minor `T3-SMEM` tail)* | Blocked LU `NB=128` + `32×32` in-reg `TRTRI` (`81.1×` vs. base, `0.80×` cuSOLVER) | Volkov & Demmel '08; Tomov '10 |
+| `spgemm_hash` | **Tier 3** | `T2-Layout`, `T2-Sched`, `T2-Prec` | **`T3-SMEM`** | 32-row/warp L2 hash + binned `int32` `tl.sort` (`8.5×` vs. base, `0.78×` cuSPARSE) | Nagasaka '17 (`nsparse`) |
+| `sptrsv_level` | **Tier 3** | `T2-Sched`, `T2-Dataflow` | **`T3-Sync`** | Persistent `grid_sync` + `.cg` loads (`16.0×` vs. base, `0.58×` cuSPARSE) | Naumov '11; Liu '16 |
+| `smith_waterman` | **Tier 3** | `T2-Algo`, `T2-Sched`, `T2-Dataflow` | **`T3-SMEM`, `T3-WarpISA`** | Persistent `64×64` wavefront + coalesced L1 `ad_buf` (`100.7×` vs. base, `18.3%` Emp) | Che '09; Schmidt '24; Gupta '12 |
+| `needleman_wunsch` | **Tier 3** | `T2-Algo`, `T2-Sched`, `T2-Dataflow` | **`T3-SMEM`, `T3-WarpISA`** | Same persistent `64×64` wavefront + L1 `ad_buf` (`127.8×` vs. base, `20.6%` Emp) | Che '09; Schmidt '24; Gupta '12 |
+| `triangle_count` | **Tier 3** | `T2-Algo`, `T2-Prec`, `T2-Sched` | **`T3-SMEM`, `T3-WarpISA`** | Vectorized `int32` binary search + range skip (`14.1×` vs. base, `65.1%` Emp INT) | Hu '18 (`TriCore`) |
+| `bfs` | **`WA-Setup`** | `T2-Algo`, `T2-Sched` | **`WA-Setup`, `T3-Launch`** | Persistent bottom-up early exit (`132.7×` vs. base, `51.6 µs` GPU = 87% launch) | Beamer '12; Merrill '12; Gupta '12 |
 
 ---
 
@@ -78,6 +99,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   * Next step (`k0 = 2`) finishes the final $2 \times 2$ diagonal block $A_{22}$ and $b_2$ directly in Stage 1.
 
 * **Why it suits GPU / Triton:** Blocking collapses `N - 1` memory-bound rank-1 sweeps into `N / NB` coarse steps where over 95% of FLOPs execute as high-throughput, L2-swizzled `tl.dot` matrix multiplications with `NB`-times less DRAM traffic.
+* **Taxonomy & Optimization Papers:** **Tier 2** — `T2-Algo`, `T2-Dataflow`, `T2-Sched` *(minor `T3-SMEM` diagonal-panel tail; `0.80×` cuSOLVER)*. Refs: Volkov & Demmel (SC '08); Tomov, Dongarra & Baboulin (MAGMA, 2010).
 
 ---
 
@@ -95,6 +117,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
     * CTA 1 simultaneously reads columns `0..3` → `[7, 8]`, adds columns `4..5` → `[1, 5]` → writes `out[2:4] = [8, 13]`.
 
 * **Why it suits GPU / Triton:** Streaming contiguous `BLOCK_M × BLOCK_K` tiles into register accumulators achieves 100% coalesced unit-stride DRAM reads with zero inter-CTA synchronization or atomics, saturating GDDR7 memory bandwidth.
+* **Taxonomy & Optimization Papers:** **Tier 1** — `T1-Dataflow` (`96.6%` Emp DRAM roof, `0.96×` CUB). Refs: Harris (NVIDIA '07); Ryoo et al. (PPoPP '08).
 
 ---
 
@@ -111,6 +134,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   * **CTA 1 (rows 2–3)** concurrently computes $\begin{pmatrix}3&1\\2&0\end{pmatrix}\text{star} = \begin{pmatrix}7&3\\4&0\end{pmatrix}$ and writes `Q[2:4]` → $\begin{pmatrix}8&3\\4&1\end{pmatrix}$.
 
 * **Why it suits GPU / Triton:** Flattening exposes millions of independent rows while Triton JIT-specializes for the tiny non-power-of-2 `9 × 9` inner dimension, keeping `star` resident per CTA and fusing `Q += I @ star` into a single bandwidth-bound pass that beats fixed-tile cuBLASLt.
+* **Taxonomy & Optimization Papers:** **Tier 1** — `T1-Specialize`, `T1-Dataflow` (`90.0%` Emp DRAM roof, **`1.65×` cuBLASLt**). Refs: Dorozhinskii & Bader (HPC Asia '21, `gemmforge`); Yang et al. (ASPLOS '20, Interstellar).
 
 ---
 
@@ -136,6 +160,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   Each wave `d` only reads the two contiguous rows `ad_buf[d - 1]` and `ad_buf[d - 2]`, writes `ad_buf[d]` in one unit-stride store, and flushes completed tiles to `H` in coalesced row chunks.
 
 * **Why it suits GPU / Triton:** Transforming row-major dependencies into 2D-tiled anti-diagonal wavefronts exposes massive parallel work across tiles and vector lanes inside a single cooperative launch while keeping active diagonals L1-resident and global writes coalesced.
+* **Taxonomy & Optimization Papers:** **Tier 3** — `T2-Algo`, `T2-Sched`, `T2-Dataflow` $\to$ capped by **`T3-SMEM`, `T3-WarpISA`** (`100.7×` vs. base, `18.3%` Emp INT; CUDA+DPX case study `0.42×`). Refs: Che et al. (IISWC '09, Rodinia `nw`); Schmidt et al. (BMC Bioinf. '24, `CUDASW++4.0`); Gupta et al. (InPar '12); Xiao & Feng (IPDPS '10).
 
 ---
 
@@ -158,6 +183,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   ```
 
 * **Why it suits GPU / Triton:** The 2D-tiled cooperative wavefront turns a strictly sequential $O(N^2)$ recurrence into one kernel launch of coalesced vectorized anti-diagonal updates with near-minimal DRAM traffic (`1.15×` writeback floor).
+* **Taxonomy & Optimization Papers:** **Tier 3** — `T2-Algo`, `T2-Sched`, `T2-Dataflow` $\to$ capped by **`T3-SMEM`, `T3-WarpISA`** (`127.8×` vs. base, `20.6%` Emp INT; CUDA+DPX case study `0.47×`). Refs: Che et al. (IISWC '09, Rodinia `nw`); Schmidt et al. (BMC Bioinf. '24); Gupta et al. (InPar '12).
 
 ---
 
@@ -180,6 +206,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   * **Norm kernel** sums `partial` (`1.000`) and divides `new` in place, then swaps buffers for the next sweep.
 
 * **Why it suits GPU / Triton:** Streaming contiguous rows of `T` against an L1/L2-cached `rank` vector with a fused damping/teleport/partial-sum epilogue eliminates extra memory passes and saturates DRAM bandwidth at `96%` of hardware peak.
+* **Taxonomy & Optimization Papers:** **Tier 1** — `T1-Dataflow` (`96.1%` Emp DRAM roof, `0.99×` cuBLAS+CUB; future `T2-Layout` CSR option on 15%-dense input). Refs: Bell & Garland (NVR-2008-004 / SC '09).
 
 ---
 
@@ -198,6 +225,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   * **Sweep 4 (reads only Row 3):** no improvement → `active = []` → converged (rows 0 and 1 were skipped on sweeps 3–4).
 
 * **Why it suits GPU / Triton:** Restricting coalesced 2D-tiled row reads exclusively to active frontier vertices avoids redundant matrix sweeps and temporary allocations while keeping active row reads at `96.5%` of peak DRAM bandwidth.
+* **Taxonomy & Optimization Papers:** **Tier 2** — `T2-Algo`, `T1-Dataflow` (`3.18×` vs. base, `96.5%` Emp / `75.7%` Alg DRAM floor). Refs: Busato & Bombieri (IEEE TPDS '16); Merrill et al. (PPoPP '12).
 
 ---
 
@@ -221,6 +249,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   * On dense 15%-edge graphs, almost every tile early-exits after reading only `~7` frontier rows (`0.14%` of the `7.2 GB` matrix), finishing GPU work in `51 µs`.
 
 * **Why it suits GPU / Triton:** Combining a single persistent cooperative launch with tile-level bottom-up early exit eliminates per-level launch loops and skips over 99.8% of the dense adjacency matrix in parallel across SMs.
+* **Taxonomy & Optimization Papers:** **`WA-Setup` (Work-Avoidant / Setup-Limited)** — `T2-Algo`, `T2-Sched` $\to$ **`WA-Setup`, `T3-Launch`** (`132.7×` vs. base, `51.6 µs` GPU = 87% Python launch floor). Refs: Beamer, Asanović & Patterson (SC '12); Merrill et al. (PPoPP '12); Gupta et al. (InPar '12).
 
 ---
 
@@ -242,6 +271,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   * Repeating across all edges in parallel yields `2 + 1 + 0 + 2 + 1 + 1 = 7` total triangles.
 
 * **Why it suits GPU / Triton:** Mapping one lookup key per warp lane in `int32` across thousands of independent edges keeps all 32 SIMD lanes busy with minimal global atomics, pushing the GPU to `65%` of its peak integer instruction issue rate.
+* **Taxonomy & Optimization Papers:** **Tier 3** — `T2-Algo`, `T2-Prec`, `T2-Sched` $\to$ capped by **`T3-SMEM`, `T3-WarpISA`** (`14.1×` vs. base, `65.1%` Emp INT / `1.57%` Alg). Refs: Hu, Liu & Huang (SC '18, `TriCore`).
 
 ---
 
@@ -265,6 +295,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   * **Level 2:** `x[4] = (5 - 1·2 - 1·1) / 2 = 1` → solution `x = [2, 2, 2, 1, 1]`.
 
 * **Why it suits GPU / Triton:** Fusing thousands of tiny level launches into a single persistent cooperative grid with `.cg` L2-coherent loads eliminates host launch overhead (`1.03×` launch ratio) and achieves minimal `1.03×` compulsory DRAM traffic.
+* **Taxonomy & Optimization Papers:** **Tier 3** — `T2-Sched`, `T2-Dataflow` $\to$ capped by **`T3-Sync`** (`16.0×` vs. base, `0.58×` cuSPARSE `SpSV`). Refs: Naumov (NVIDIA NVR-2011-001, 2011); Liu et al. (Euro-Par '16, sync-free contrast); Gupta et al. (InPar '12).
 
 ---
 
@@ -287,6 +318,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   * Store `C_{0,1} = acc` to DRAM **once**.
 
 * **Why it suits GPU / Triton:** Keeping each output block stationary in registers across all matched `k` blocks eliminates outer-product scatter traffic, while flattening non-power-of-2 `22 × 22` blocks into a 1D `512`-lane tile minimizes SIMT padding to `5.8%` and hits `98.9%` of the GPU's FP64 roofline (`2.32×` faster than cuBLAS).
+* **Taxonomy & Optimization Papers:** **Tier 2** — `T2-Layout`, `T2-Dataflow`, `T2-Algo` (**`97.0%` Emp / `98.9%` Alg FP64 roof, `2.32×` cuBLAS**). Refs: Sivkov, Lazzaro & Hutter (`arXiv:1910.04796`, `DBCSR`/`LIBCUSMM`); Yang et al. (ASPLOS '20, Interstellar).
 
 ---
 
@@ -311,6 +343,7 @@ Reference hardware: **NVIDIA GeForce RTX 5060 Ti** (Blackwell CC 12.0 — `36 SM
   * **Binned `tl.sort` (bin `<= 4`):** sorts both rows in registers → `C_indices = [1, 2, 3 | 0, 1, 2, 3]`.
 
 * **Why it suits GPU / Triton:** Assigning one independent row and disjoint `int32` hash table to each warp lane unlocks full 32-lane SIMD utilization without shared-memory `atomicCAS`, while decoupling sorting into exact power-of-2 bins lets `tl.sort` run register-resident at `80%` of DRAM bandwidth.
+* **Taxonomy & Optimization Papers:** **Tier 3** — `T2-Layout`, `T2-Sched`, `T2-Prec` $\to$ capped by **`T3-SMEM`** (`8.5×` vs. base, `0.78×` cuSPARSE). Refs: Nagasaka, Nukada & Matsuoka (ICPP '17, `nsparse`).
 
 
 
