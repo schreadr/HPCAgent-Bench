@@ -7,9 +7,6 @@
 
 # backtrack_branch_bound
 subset_sum                        | add_item_kernel
-# nqueens skipped: its XL (N=19) Triton autotune alone took 10656 s (~3 h) in
-# job 15907, past the whole 3 h allocation. The compile fix is verified at
-# preset S; XL nqueens is reference-bound anyway (see eval logs).
 
 # dense_linear_algebra
 qe_addusxx_g                      | _addusxx_g_kernel

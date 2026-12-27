@@ -1,5 +1,4 @@
-# Roofline input file: khaled-dev-2 lib-comparison kernel set (11 kernels,
-# nqueens excluded -- XL autotune ~3 h, reference-bound anyway).
+# Roofline input file: khaled-dev-2 lib-comparison kernel set.
 # Format: benchmark_name | triton_kernel_1, triton_kernel_2, ...
 # Kernel names verified against the actual @triton.jit definitions
 # (rooflining/benchmarks_khaled.txt).
@@ -16,7 +15,6 @@ distribution_search               | _candidates_kernel, _fill_kernel
 eigh_generalized                  | _mirror_kernel, _mirror_kernel, _gauge_kernel
 householder_qr                    | _prep_kernel, _partial_kernel, _reduce_kernel, _update_kernel
 largest_eigenval                  | _select_kernel
-cloudsc_lu_solver                 | _lu_kernel
 mixed_precision_ir                | _panel_kernel, _update_kernel
 qe_newdxx_g                       | _newdxx_kernel
 portfolio_optimization            | _risk_kernel, _finish_kernel
