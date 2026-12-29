@@ -10,7 +10,6 @@ subset_sum
 qe_addusxx_g
 comet_int4_gemm
 distribution_search
-eigh_generalized
 householder_qr
 largest_eigenval
 mixed_precision_ir
