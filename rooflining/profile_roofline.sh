@@ -165,7 +165,7 @@ CYCLES="${CYCLES:-1}"                     # Explicit mode: number of full subker
 LAUNCH_SKIP="${LAUNCH_SKIP:-0}"           # Explicit mode: matching launches to skip before capturing (default: 0)
 TIMING_REPEATS="${TIMING_REPEATS:-3}"     # Pass 1: warmed-up CUDA-event runs for median full_call_time_s
 RUN_REPEATS="${RUN_REPEATS:-1}"           # Pass 2: `-r` repetitions passed to `hpcagent-bench run-framework` under ncu
-NCU_SAMPLES_PER_KERNEL="${NCU_SAMPLES_PER_KERNEL:-1}"  # Auto mode: representative invocations per unique kernel (1=mean-duration, >1=quantiles, 0=all)
+NCU_SAMPLES_PER_KERNEL="${NCU_SAMPLES_PER_KERNEL:-5}"  # Auto mode: representative invocations per unique kernel (default: 5 stratified quantiles; 1=mean-duration, 0=all)
 CANON_DB="${CANON_DB:-}"                  # Optional HPCAgent-Bench SQLite canon DB for wall runtimes in plot_roofline.py
 CANON_RUN="${CANON_RUN:-}"                # Optional run filter for CANON_DB
 CUDA_MODULE="${CUDA_MODULE:-cuda/13.4.1}"  # Matches Blackwell (5060 Ti / GB10) and .ncu-repz format

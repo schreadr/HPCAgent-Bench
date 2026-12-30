@@ -583,7 +583,7 @@ def discover_benchmark_kernels(
     datatype: str,
     stats_only: bool = False,
     timing_repeats: int = 3,
-    samples_per_kernel: int = 1,
+    samples_per_kernel: int = 5,
 ) -> Dict[str, object]:
     import torch
     from hpcagent_bench.frameworks import Benchmark, generate_framework
@@ -734,8 +734,8 @@ def main() -> None:
     parser.add_argument(
         "--samples-per-kernel",
         type=int,
-        default=1,
-        help="Representative invocations to select per unique discovered kernel (default: 1 = mean-duration invocation; 0 = all).",
+        default=5,
+        help="Representative invocations to select per unique discovered kernel (default: 5 stratified quantiles; 1 = mean-duration, 0 = all).",
     )
     parser.add_argument("--stats-only", action="store_true", help="Skip torch.profiler discovery; only warm up and collect runtime stats.")
     parser.add_argument("--out-json", required=True, help="Path to write JSON manifest")

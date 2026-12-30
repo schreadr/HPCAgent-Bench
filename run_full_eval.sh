@@ -354,7 +354,7 @@ print_run_metadata() {
     echo "Roofline file:  $ROOFLINE_FILE"
     echo "Numba DB:       ${NUMBA_DB:-<none / skipped>}"
     echo "Preset / Dtype: $PRESET / $DATATYPE"
-    echo "Reps / Timeout: reps=${REPS} | per-kernel timeout=${TIMEOUT}s"
+    echo "Reps / Timeout: reps=${REPS} | per-kernel timeout=${TIMEOUT}s | ncu_samples=${NCU_SAMPLES_PER_KERNEL:-5}"
     echo "Flags:          clean_triton_db=${CLEAN_TRITON_DB} lib_run_triton=${LIB_RUN_TRITON} rebuild_libs=${REBUILD_LIBS}"
     echo "Run bundle dir: $RUN_DIR"
     echo "Output archive: $ZIP_OUT"
@@ -390,6 +390,7 @@ SYSINFO_ARGS=(
     --config "kernel_file=${KERNEL_FILE}"
     --config "preset_l_file=${PRESET_L_FILE:-none}"
     --config "roofline_file=${ROOFLINE_FILE}"
+    --config "ncu_samples_per_kernel=${NCU_SAMPLES_PER_KERNEL:-5}"
     --config "numba_db=${NUMBA_DB:-none}"
     --config "clean_triton_db=${CLEAN_TRITON_DB}"
     --config "lib_run_triton=${LIB_RUN_TRITON}"
@@ -573,6 +574,7 @@ if [[ "$SKIP_ROOFLINE" -eq 0 ]]; then
         "PRESET=${PRESET}"
         "DTYPE=${DATATYPE}"
         "OUT_DIR=${ROOFLINE_DIR}"
+        "NCU_SAMPLES_PER_KERNEL=${NCU_SAMPLES_PER_KERNEL:-5}"
     )
     if [[ -f "$TRITON_DB" ]]; then
         ROOFLINE_ENV+=("CANON_DB=${TRITON_DB}")
