@@ -11,7 +11,6 @@ distribution_search
 gaussian
 householder_qr
 ls3df_kleinman_bylander_nonlocal
-largest_eigenval
 mixed_precision_ir
 qe_newdxx_g
 portfolio_optimization

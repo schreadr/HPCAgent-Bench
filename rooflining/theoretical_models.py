@@ -357,14 +357,6 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
         w_alg=lambda p, e: float(144 * 2 * (65 + 64) * 64 * 12 + p["V"]),
         rationale="144 grid candidates x 2 branches x (65 scan + 64 outer bisections) x 64 inner bisections (~12 FLOPs each) + V-element fill/norm.",
     ),
-    "eigh_generalized": ModelSpec(
-        category="dense_linear_algebra",
-        op_kind="FLOP",
-        scope="full",
-        w_alg=lambda p, e: float((2 * 4 * (16.0 / 3.0) + 32.0) * (p["N"] ** 3)),
-        uses_vendor_or_torch=True,
-        rationale="Generalized Hermitian eigh with eigenvectors: 2 complex Hermitian eigendecompositions (each 4 x 14/3 N^3 real FLOPs: tridiagonalization 4/3 + tridiagonal D&C eigensolve ~4/3 + back-transformation 2) + 4 complex GEMMs (32 N^3 real FLOPs).",
-    ),
     "gaussian": ModelSpec(
         category="dense_linear_algebra",
         op_kind="FLOP",
@@ -394,14 +386,6 @@ THEORETICAL_MODELS: Dict[str, ModelSpec] = {
         rationale="Three dense GEMMs, n products and n - 1 adds per element: beta^T@psi np*ns*(2ng-1) + dij@overlap np*ns*(2np-1) "
         "+ beta@coupled ng*ns*(2np-1). Classical products: Strassen-type schemes are excluded by convention. "
         "B_min reads beta TWICE: the second GEMM needs the full ngrid reduction of the first, and beta (GBs) cannot stay on chip.",
-    ),
-    "largest_eigenval": ModelSpec(
-        category="dense_linear_algebra",
-        op_kind="FLOP",
-        scope="full",
-        w_alg=lambda p, e: float((8.0 / 3.0) * (p["N"] ** 3)),
-        uses_vendor_or_torch=True,
-        rationale="Symmetric dense eigensolve with eigenvectors: (4/3)N^3 Householder tridiagonalization + (4/3)N^3 eigenvector back-transform.",
     ),
     "mixed_precision_ir": ModelSpec(
         category="dense_linear_algebra",

@@ -11,7 +11,6 @@ qe_addusxx_g
 comet_int4_gemm
 distribution_search
 householder_qr
-largest_eigenval
 mixed_precision_ir
 qe_newdxx_g
 portfolio_optimization

@@ -13,7 +13,6 @@ qe_addusxx_g                      | _addusxx_g_kernel
 comet_int4_gemm                   | _comet_kernel
 distribution_search               | _scan_kernel, _solve_kernel, _select_kernel, _fill_kernel
 householder_qr                    | _panel_kernel, _vtx_kernel, _reduce_t_kernel, _tfactor_kernel, _sub_kernel, _partial_kernel, _reduce_kernel, _backsolve_kernel
-largest_eigenval                  | _select_kernel
 mixed_precision_ir                | _panel_kernel, _update_kernel, _gemm32_kernel, _residual_kernel
 qe_newdxx_g                       | _newdxx_kernel
 portfolio_optimization            | _risk_kernel, _finish_kernel
