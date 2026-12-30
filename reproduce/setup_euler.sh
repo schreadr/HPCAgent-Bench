@@ -45,11 +45,68 @@ pip install -e "${REPO_ROOT}/agent" -e "${REPO_ROOT}"
 
 # 4. Pre-cache SuiteSparse matrices on the login node (compute nodes may lack outbound internet)
 echo "--> Pre-caching SuiteSparse matrices for sptrsv_level..."
+# Spack-built Python on Euler often lacks a default CA bundle path; point SSL_CERT_FILE to one.
+if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+    for _ca in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem; do
+        if [[ -f "$_ca" ]]; then
+            export SSL_CERT_FILE="$_ca"
+            break
+        fi
+    done
+    if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+        _certifi="$(python -c 'import certifi; print(certifi.where())' 2>/dev/null || true)"
+        [[ -n "$_certifi" && -f "$_certifi" ]] && export SSL_CERT_FILE="$_certifi"
+    fi
+fi
+
 python - <<'PY'
-from hpcagent_bench.support.helpers.sparse.generators import fetch_suitesparse
+import shutil, subprocess, tarfile, tempfile
+from pathlib import Path
+from hpcagent_bench.support.helpers.sparse.generators import (
+    SuiteSparseUnavailable,
+    cache_dir,
+    fetch_suitesparse,
+)
+
+FALLBACK_MIRRORS = (
+    "https://www.cise.ufl.edu/research/sparse/MM",
+    "https://sparse.vanderbilt.edu/MM",
+)
+
+def ensure_matrix(matrix: str) -> Path:
+    try:
+        return fetch_suitesparse(matrix)
+    except SuiteSparseUnavailable as exc:
+        print(f"    [warn] Python urllib fetch failed for {matrix} ({exc}); trying curl fallback...")
+    group, name = matrix.split("/", 1)
+    ss_dir = cache_dir() / "suitesparse"
+    extracted = ss_dir / name
+    mtx_path = extracted / f"{name}.mtx"
+    if mtx_path.exists():
+        return mtx_path
+    if not shutil.which("curl"):
+        raise RuntimeError(f"Could not download {matrix} and 'curl' is not available.")
+    staging = Path(tempfile.mkdtemp(prefix=f".{name}-", dir=ss_dir))
+    try:
+        tarball = staging / f"{name}.tar.gz"
+        for root in FALLBACK_MIRRORS:
+            url = f"{root}/{group}/{name}.tar.gz"
+            res = subprocess.run(["curl", "-fSL", "--retry", "3", "-o", str(tarball), url], check=False)
+            if res.returncode == 0 and tarball.exists() and tarball.stat().st_size > 0:
+                break
+        else:
+            raise RuntimeError(f"All mirrors failed for {matrix} (also check system CA certs or pre-seed {ss_dir}).")
+        with tarfile.open(tarball, "r:gz") as tf:
+            tf.extractall(staging, filter="data")
+        if not (staging / name / f"{name}.mtx").exists():
+            raise RuntimeError(f"Archive for {matrix} did not contain {name}.mtx")
+        (staging / name).replace(extracted)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return mtx_path
 
 for matrix in ("Schmid/thermal1", "Um/offshore", "Schmid/thermal2", "Oberwolfach/boneS10"):
-    path = fetch_suitesparse(matrix)
+    path = ensure_matrix(matrix)
     print(f"    Cached: {matrix} -> {path}")
 PY
 
