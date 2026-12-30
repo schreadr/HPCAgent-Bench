@@ -338,6 +338,12 @@ def _collect_python_packages() -> dict[str, Any]:
         pass
 
     info["key_packages"] = versions
+    try:
+        import hpcagent_bench  # type: ignore
+
+        info["hpcagent_bench_source"] = str(pathlib.Path(hpcagent_bench.__file__).resolve())
+    except Exception:
+        pass
     info["installed_package_count"] = len(all_installed)
     info["all_packages"] = dict(sorted(all_installed.items(), key=lambda kv: kv[0].lower()))
     return info
@@ -539,6 +545,8 @@ def _render_markdown(data: dict[str, Any]) -> str:
         else:
             lines.append(f"- **{k}:** `{v}`")
     lines.append(f"- **Python:** `{py.get('version', '?')}` (`{py.get('executable', '?')}`)")
+    if py.get("hpcagent_bench_source"):
+        lines.append(f"- **hpcagent_bench source:** `{py['hpcagent_bench_source']}`")
     if py.get("key_packages"):
         lines.append("")
         lines.append("### Key Python & CUDA Packages")

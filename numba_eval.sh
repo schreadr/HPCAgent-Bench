@@ -384,6 +384,31 @@ except Exception:
 
 slurm = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("SLURM_", "SLURMD_"))}
 
+hb_source = None
+git_info = {"available": False}
+try:
+    import hpcagent_bench
+    hb_source = str(pathlib.Path(hpcagent_bench.__file__).resolve())
+except Exception:
+    pass
+for cand_root in [pathlib.Path.cwd(), *( [pathlib.Path(hb_source).parent.parent] if hb_source else [] )]:
+    if (cand_root / ".git").exists():
+        cwd_s = str(cand_root)
+        st = run(["git", "-C", cwd_s, "status", "--porcelain"])
+        dirty_lines = st.splitlines() if st else []
+        git_info = {
+            "available": True,
+            "repo_root": cwd_s,
+            "remote_origin": run(["git", "-C", cwd_s, "config", "--get", "remote.origin.url"]),
+            "branch": run(["git", "-C", cwd_s, "rev-parse", "--abbrev-ref", "HEAD"]),
+            "commit": run(["git", "-C", cwd_s, "rev-parse", "HEAD"]),
+            "commit_date": run(["git", "-C", cwd_s, "show", "-s", "--format=%cI", "HEAD"]),
+            "commit_subject": run(["git", "-C", cwd_s, "show", "-s", "--format=%s", "HEAD"]),
+            "dirty": len(dirty_lines) > 0,
+            "dirty_count": len(dirty_lines),
+        }
+        break
+
 payload = {
     "schema": "hpcagent-bench-artifact-system-info-v1",
     "role": "CPU Baseline (Numba)",
@@ -416,11 +441,13 @@ payload = {
     "python": {
         "executable": sys.executable,
         "version": sys.version.replace("\n", " "),
+        "hpcagent_bench_source": hb_source,
         "key_packages": key_pkgs,
         "installed_package_count": len(all_pkgs),
         "all_packages": dict(sorted(all_pkgs.items(), key=lambda kv: kv[0].lower())),
     },
     "environment_variables": env_vars,
+    "git": git_info,
 }
 
 pathlib.Path(out_json).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -434,6 +461,15 @@ md = [
     f"- **Command:** `{orig_cmd}`",
     f"- **Run Config:** preset=`{preset}`, datatype=`{datatype}`, repeat=`{reps}`, timeout=`{timeout_s}s`, kernels=`{n_kernels}` (`{kernel_file}`), db=`{canon_db}`",
 ]
+if git_info.get("available"):
+    md += [
+        f"- **Git Repository:** `{git_info.get('remote_origin') or git_info.get('repo_root')}`",
+        f"- **Git Branch / Commit:** `{git_info.get('branch')}` @ `{git_info.get('commit')}`",
+        f"- **Commit Date / Subject:** `{git_info.get('commit_date')}` — {git_info.get('commit_subject')}",
+        f"- **Working Tree Dirty:** `{git_info.get('dirty')}` ({git_info.get('dirty_count', 0)} path(s))",
+    ]
+if hb_source:
+    md.append(f"- **hpcagent_bench source:** `{hb_source}`")
 if slurm:
     md += ["", "## 2. Slurm Allocation"]
     for k in ("SLURM_JOB_ID", "SLURM_JOB_NAME", "SLURM_JOB_PARTITION", "SLURM_JOB_ACCOUNT", "SLURM_NODELIST", "SLURMD_NODENAME", "SLURM_NTASKS", "SLURM_CPUS_PER_TASK", "SLURM_MEM_PER_CPU", "SLURM_MEM_PER_NODE"):
