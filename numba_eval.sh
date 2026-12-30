@@ -26,6 +26,7 @@ ORIG_CMD="$0 $*"
 
 # Default values
 KERNEL_FILE_ARG=""
+PRESET_L_FILE_ARG=""
 FRAMEWORK="numba"
 TIMEOUT=600
 REPS=1
@@ -49,6 +50,9 @@ OPTIONS:
                         a bare name is looked up in kernels_eval/, then in the current
                         directory. Copy the list to the cluster (no repo checkout there).
                         Default: kernels_eval/all_kernels.txt
+
+  --preset-l-file FILE  Optional extra kernel list (same format as --file): any kernel
+                        listed here is ALWAYS executed with preset L regardless of -p.
   
   -t TIMEOUT            Timeout in seconds for each kernel execution
                         Default: 600 (10 minutes)
@@ -95,6 +99,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --file)
             KERNEL_FILE_ARG="${2:?--file needs a value}"
+            shift 2
+            ;;
+        --preset-l-file)
+            PRESET_L_FILE_ARG="${2:?--preset-l-file needs a value}"
             shift 2
             ;;
         -t)
@@ -182,6 +190,27 @@ if [ "${#KERNELS[@]}" -eq 0 ]; then
     exit 1
 fi
 
+# Optional list of kernels that must always run with preset L
+PRESET_L_FILE=""
+declare -A PRESET_L_SET=()
+if [ -n "$PRESET_L_FILE_ARG" ]; then
+    if [[ "$PRESET_L_FILE_ARG" = /* ]] || [[ "$PRESET_L_FILE_ARG" = ./* ]] || [[ "$PRESET_L_FILE_ARG" = ../* ]]; then
+        PRESET_L_FILE="$PRESET_L_FILE_ARG"
+    elif [ -f "${KERNELS_EVAL_DIR}/${PRESET_L_FILE_ARG}" ]; then
+        PRESET_L_FILE="${KERNELS_EVAL_DIR}/${PRESET_L_FILE_ARG}"
+    else
+        PRESET_L_FILE="./${PRESET_L_FILE_ARG}"
+    fi
+    if [ ! -f "$PRESET_L_FILE" ]; then
+        echo "Error: Preset-L kernel file '$PRESET_L_FILE' not found!" >&2
+        exit 1
+    fi
+    while IFS= read -r _lk; do
+        _lk="$(printf '%s' "$_lk" | sed -e 's/#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        [ -n "$_lk" ] && PRESET_L_SET["$_lk"]=1
+    done < "$PRESET_L_FILE"
+fi
+
 # Hard wall-clock limit per kernel, enforced from outside the process (twice the -t timeout).
 HARD_TIMEOUT=$((TIMEOUT))
 
@@ -229,11 +258,11 @@ mkdir -p "$RESULTS_DIR" "$LOG_DIR"
 # Self-contained (no external repo script required on the standalone CPU cluster).
 SYSINFO_MD="${RESULTS_DIR}/numba_${PRESET}_${DATATYPE}_system_info.md"
 SYSINFO_JSON="${RESULTS_DIR}/numba_${PRESET}_${DATATYPE}_system_info.json"
-python - "$SYSINFO_MD" "$SYSINFO_JSON" "$ORIG_CMD" "$KERNEL_FILE" "${#KERNELS[@]}" "$PRESET" "$DATATYPE" "$REPS" "$TIMEOUT" "$CANON_DB" <<'PY'
+python - "$SYSINFO_MD" "$SYSINFO_JSON" "$ORIG_CMD" "$KERNEL_FILE" "${#KERNELS[@]}" "$PRESET" "$DATATYPE" "$REPS" "$TIMEOUT" "$CANON_DB" "${PRESET_L_FILE:-none}" "${#PRESET_L_SET[@]}" <<'PY'
 import datetime, json, os, pathlib, platform, re, resource, shutil, socket, subprocess, sys
 from importlib import metadata
 
-out_md, out_json, orig_cmd, kernel_file, n_kernels, preset, datatype, reps, timeout_s, canon_db = sys.argv[1:11]
+out_md, out_json, orig_cmd, kernel_file, n_kernels, preset, datatype, reps, timeout_s, canon_db, preset_l_file, n_preset_l = sys.argv[1:13]
 
 
 def run(cmd, timeout=10.0):
@@ -367,6 +396,8 @@ payload = {
         "kernel_file": kernel_file,
         "kernel_count": int(n_kernels),
         "preset": preset,
+        "preset_l_file": preset_l_file,
+        "preset_l_count": int(n_preset_l),
         "datatype": datatype,
         "repeat": int(reps),
         "timeout_s": int(timeout_s),
@@ -452,6 +483,9 @@ echo "HPCAgent-Bench Numba Evaluation Run"
 echo "=========================================="
 echo "Kernel file:  $KERNEL_FILE"
 echo "Kernels:      ${#KERNELS[@]} kernel(s)"
+if [ -n "$PRESET_L_FILE" ]; then
+    echo "Preset-L list:$PRESET_L_FILE (${#PRESET_L_SET[@]} kernel(s) forced to L)"
+fi
 echo "Framework:    $FRAMEWORK"
 echo "Preset:       $PRESET"
 echo "Datatype:     $DATATYPE"
@@ -508,11 +542,19 @@ for kernel in "${KERNELS[@]}"; do
 
     count=$((count + 1))
     log="$LOG_DIR/${kernel}_${FRAMEWORK}.log"
+    forced_l=0
     run_preset="$PRESET"
-    if [ "$PRESET" = "XL-if-possible" ]; then
+    if [ -n "${PRESET_L_SET[$kernel]+x}" ]; then
+        run_preset="L"
+        forced_l=1
+    elif [ "$PRESET" = "XL-if-possible" ]; then
         run_preset="XL"
     fi
-    echo "[$count/$total] $FRAMEWORK / $kernel (preset $run_preset, timeout ${TIMEOUT}s)"
+    if [ "$forced_l" -eq 1 ]; then
+        echo "[$count/$total] $FRAMEWORK / $kernel (preset L [forced by --preset-l-file], timeout ${TIMEOUT}s)"
+    else
+        echo "[$count/$total] $FRAMEWORK / $kernel (preset $run_preset, timeout ${TIMEOUT}s)"
+    fi
 
     # Run the benchmark with preset-specific database.
     # -t only interrupts the first execution, and not while the main thread is inside a compiled numba
@@ -524,7 +566,7 @@ for kernel in "${KERNELS[@]}"; do
             -d "$dtype" \
             >"$log" 2>&1 || rc=$?
 
-    if [ "$PRESET" = "XL-if-possible" ] && did_timeout "$rc" "$log"; then
+    if [ "$forced_l" -eq 0 ] && [ "$PRESET" = "XL-if-possible" ] && did_timeout "$rc" "$log"; then
         echo "    TIMED OUT at XL (rc=$rc) -> falling back to preset L"
         {
             echo ""

@@ -14,6 +14,7 @@ set -u
 
 # Default values
 KERNEL_FILE_ARG=""
+PRESET_L_FILE_ARG=""
 FRAMEWORK="triton"
 TIMEOUT=600
 REPS=10
@@ -33,6 +34,9 @@ Run benchmark kernels under the triton framework with configurable parameters.
 OPTIONS:
   --file FILENAME       Kernel file name (looks in kernels_eval/) or absolute path
                         Default: kernels_eval/all_kernels.txt
+
+  --preset-l-file FILE  Optional extra kernel list (same format as --file): any kernel
+                        listed here is ALWAYS executed with preset L regardless of -p.
   
   -t TIMEOUT            Timeout in seconds for each kernel execution
                         Default: 600 (10 minutes)
@@ -108,6 +112,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --file)
             KERNEL_FILE_ARG="$2"
+            shift 2
+            ;;
+        --preset-l-file)
+            PRESET_L_FILE_ARG="$2"
             shift 2
             ;;
         -t)
@@ -195,6 +203,27 @@ if [ "${#KERNELS[@]}" -eq 0 ]; then
     exit 1
 fi
 
+# Optional list of kernels that must always run with preset L
+PRESET_L_FILE=""
+declare -A PRESET_L_SET=()
+if [ -n "$PRESET_L_FILE_ARG" ]; then
+    if [[ "$PRESET_L_FILE_ARG" = /* ]] || [[ "$PRESET_L_FILE_ARG" = ./* ]] || [[ "$PRESET_L_FILE_ARG" = ../* ]]; then
+        PRESET_L_FILE="$PRESET_L_FILE_ARG"
+    elif [ -f "${KERNELS_EVAL_DIR}/${PRESET_L_FILE_ARG}" ]; then
+        PRESET_L_FILE="${KERNELS_EVAL_DIR}/${PRESET_L_FILE_ARG}"
+    else
+        PRESET_L_FILE="./${PRESET_L_FILE_ARG}"
+    fi
+    if [ ! -f "$PRESET_L_FILE" ]; then
+        echo "Error: Preset-L kernel file '$PRESET_L_FILE' not found!" >&2
+        exit 1
+    fi
+    while IFS= read -r _lk; do
+        _lk="$(printf '%s' "$_lk" | sed -e 's/#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        [ -n "$_lk" ] && PRESET_L_SET["$_lk"]=1
+    done < "$PRESET_L_FILE"
+fi
+
 # Determine preset-specific database path
 CANON_DB="${RESULTS_DIR}/triton_${PRESET}_${DATATYPE}.db"
 
@@ -207,6 +236,9 @@ echo "HPCAgent-Bench Triton Evaluation Run"
 echo "=========================================="
 echo "Kernel file:  $KERNEL_FILE"
 echo "Kernels:      ${#KERNELS[@]} kernel(s)"
+if [ -n "$PRESET_L_FILE" ]; then
+    echo "Preset-L list:$PRESET_L_FILE (${#PRESET_L_SET[@]} kernel(s) forced to L)"
+fi
 echo "Framework:    $FRAMEWORK"
 echo "Preset:       $PRESET"
 echo "Datatype:     $DATATYPE"
@@ -273,11 +305,19 @@ for kernel in "${KERNELS[@]}"; do
 
     count=$((count + 1))
     log="$LOG_DIR/${kernel}_${FRAMEWORK}.log"
+    forced_l=0
     run_preset="$PRESET"
-    if [ "$PRESET" = "XL-if-possible" ]; then
+    if [ -n "${PRESET_L_SET[$kernel]+x}" ]; then
+        run_preset="L"
+        forced_l=1
+    elif [ "$PRESET" = "XL-if-possible" ]; then
         run_preset="XL"
     fi
-    echo "[$count/$total] $FRAMEWORK / $kernel (preset $run_preset, timeout ${TIMEOUT}s)"
+    if [ "$forced_l" -eq 1 ]; then
+        echo "[$count/$total] $FRAMEWORK / $kernel (preset L [forced by --preset-l-file], timeout ${TIMEOUT}s)"
+    else
+        echo "[$count/$total] $FRAMEWORK / $kernel (preset $run_preset, timeout ${TIMEOUT}s)"
+    fi
 
     # Run the benchmark with preset-specific database
     rc=0
@@ -287,7 +327,7 @@ for kernel in "${KERNELS[@]}"; do
             -d "$dtype" \
             >"$log" 2>&1 || rc=$?
 
-    if [ "$PRESET" = "XL-if-possible" ] && did_timeout "$rc" "$log"; then
+    if [ "$forced_l" -eq 0 ] && [ "$PRESET" = "XL-if-possible" ] && did_timeout "$rc" "$log"; then
         echo "    TIMED OUT at XL (rc=$rc) -> falling back to preset L"
         {
             echo ""

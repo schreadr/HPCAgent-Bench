@@ -82,8 +82,8 @@ if not _PLOT_ONLY_MODE:
 def _read_kernel_file(path: pathlib.Path) -> list[str]:
     kernels: list[str] = []
     for line in path.read_text().splitlines():
-        s = line.strip()
-        if s and not s.startswith("#"):
+        s = line.split("#", 1)[0].strip()
+        if s:
             kernels.append(s)
     return kernels
 
@@ -96,21 +96,19 @@ def _load_lib_module(bench: Benchmark) -> ModuleType | None:
     return importlib.import_module(mod_name)
 
 
-def _load_triton_db(db_path: pathlib.Path, preset_text: str) -> dict[tuple[str, str], float]:
-    """Return {(kernel, datatype): median_ms} for latest validated triton rows in canon_db."""
+def _load_triton_db(db_path: pathlib.Path) -> dict[tuple[str, str, str], float]:
+    """Return {(kernel, preset, datatype): median_ms} for latest validated triton rows in canon_db."""
     if not db_path.is_file():
         return {}
     rows = canon_db.read(db_path, column="triton")
-    latest: dict[tuple[str, str], tuple[int, float]] = {}
+    latest: dict[tuple[str, str, str], tuple[int, float]] = {}
     for row in rows:
-        if row.get("preset") != preset_text:
-            continue
         if row.get("validated") != 1:
             continue
         med = row.get("median_ms")
         if not isinstance(med, (int, float)) or not math.isfinite(med) or med <= 0:
             continue
-        key = (str(row["kernel"]), str(row["datatype"]))
+        key = (str(row["kernel"]), str(row.get("preset") or ""), str(row["datatype"]))
         ts = int(row.get("ts_ms") or 0)
         if key not in latest or ts >= latest[key][0]:
             latest[key] = (ts, float(med))
@@ -650,14 +648,16 @@ def _save_plot(rows: list[dict[str, Any]], out_pdf: pathlib.Path, preset: str, d
 
 
 def _load_canon_column_sqlite(
-    db_path: pathlib.Path, column: str, preset_text: str | None = None
+    db_path: pathlib.Path,
+    column: str,
+    preset_text: str | None = None,
+    preset_by_kernel: dict[str, str] | None = None,
 ) -> tuple[dict[str, float], dict[str, tuple[float, ...]]]:
     """Read latest validated (median_ms, reps_ms) per kernel for `column` using stdlib sqlite3.
 
-    Works offline in `--plot-only` mode without importing `hpcagent_bench`. If `preset_text` is
-    provided and a kernel has a matching preset row, that row is preferred; otherwise (e.g.
-    `XL-if-possible` Numba DBs where some kernels fell back to `L`) the latest validated row
-    for that kernel is returned.
+    Works offline in `--plot-only` mode without importing `hpcagent_bench`. Prefers the
+    per-kernel preset in `preset_by_kernel` (or `preset_text`) when present, otherwise falls
+    back to the latest validated row for that kernel.
     """
     if not db_path.is_file():
         return {}, {}
@@ -690,7 +690,8 @@ def _load_canon_column_sqlite(
                 reps = tuple(float(x) for x in parsed if isinstance(x, (int, float)) and math.isfinite(x) and x > 0)
             except Exception:
                 reps = ()
-        prio = 1 if (preset_text is None or row_preset == preset_text) else 0
+        want_preset = (preset_by_kernel or {}).get(kname, preset_text)
+        prio = 1 if (want_preset is None or row_preset == want_preset) else 0
         cur = best.get(kname)
         if cur is None or (prio, ts) >= (cur[0], cur[1]):
             best[kname] = (prio, ts, float(med), reps)
@@ -739,7 +740,9 @@ def _save_combined_speedup_plot(
 
     Also writes `<stem>-kernels.csv` and `<stem>-summary.csv` beside `<out_pdf>` (+ `.png`).
     """
-    numba_ms, numba_reps = _load_canon_column_sqlite(numba_db_path, "numba", preset)
+    row_by_kernel = {str(r["kernel"]): r for r in rows}
+    preset_by_kernel = {k: str(r["preset"]) for k, r in row_by_kernel.items() if r.get("preset")}
+    numba_ms, numba_reps = _load_canon_column_sqlite(numba_db_path, "numba", preset, preset_by_kernel)
     if not numba_ms:
         print(f"[combined-plot] No validated Numba rows in {numba_db_path}; skipping combined plot.", flush=True)
         return
@@ -747,9 +750,7 @@ def _save_combined_speedup_plot(
     triton_db_ms: dict[str, float] = {}
     triton_db_reps: dict[str, tuple[float, ...]] = {}
     if triton_db_path is not None and triton_db_path.is_file():
-        triton_db_ms, triton_db_reps = _load_canon_column_sqlite(triton_db_path, "triton", preset)
-
-    row_by_kernel = {str(r["kernel"]): r for r in rows}
+        triton_db_ms, triton_db_reps = _load_canon_column_sqlite(triton_db_path, "triton", preset, preset_by_kernel)
     candidate_kernels = (
         list(dict.fromkeys(kernels_order))
         if kernels_order
@@ -813,7 +814,7 @@ def _save_combined_speedup_plot(
         table_records.append(
             {
                 "kernel": k,
-                "preset": preset,
+                "preset": r.get("preset") or preset,
                 "datatype": r.get("datatype") or datatype,
                 "numba_ms": n_ms,
                 "triton_ms": t_ms,
@@ -1168,6 +1169,11 @@ def _geomean(vals: list[float]) -> float | None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--file", default=None, help="Kernel list file (default: my_kernels.txt in live mode)")
+    parser.add_argument(
+        "--preset-l-file",
+        default=None,
+        help="Optional kernel list file: any kernel listed here always runs with preset L regardless of -p",
+    )
     parser.add_argument("--kernel", action="append", help="Run only specific kernel(s); overrides --file")
     parser.add_argument("-p", "--preset", default="XL", choices=["S", "M", "L", "XL"])
     parser.add_argument("-d", "--datatype", default="fp32-if-allowed")
@@ -1281,6 +1287,16 @@ def main() -> int:
             return 1
         kernels = _read_kernel_file(kf)
 
+    preset_l_kernels: set[str] = set()
+    if args.preset_l_file:
+        plf = pathlib.Path(args.preset_l_file)
+        if not plf.is_file():
+            plf = _REPO_ROOT / "kernels_eval" / args.preset_l_file
+        if not plf.is_file():
+            print(f"ERROR: Preset-L kernel file not found: {args.preset_l_file}", file=sys.stderr)
+            return 1
+        preset_l_kernels = set(_read_kernel_file(plf))
+
     # Pre-compile shared CUDA C++ library wrapper once before timing begins.
     build_cuda_refs(force=args.rebuild)
 
@@ -1291,7 +1307,7 @@ def main() -> int:
         if args.triton_db
         else out_dir / f"triton_{args.preset}_{args.datatype}.db"
     )
-    triton_db_map = {} if args.run_triton else _load_triton_db(triton_db_path, args.preset)
+    triton_db_map = {} if args.run_triton else _load_triton_db(triton_db_path)
 
     gpu_name = torch.cuda.get_device_name(0)
     print("=" * 78)
@@ -1299,6 +1315,8 @@ def main() -> int:
     print("=" * 78)
     print(f"GPU:          {gpu_name}")
     print(f"Preset:       {args.preset} | Datatype: {args.datatype} | Warmup: {warmup} | Repeat: {args.repeat}")
+    if preset_l_kernels:
+        print(f"Preset-L list:{args.preset_l_file} ({len(preset_l_kernels)} kernel(s) forced to L)")
     print(f"Validation:   {'ON (compiled oracle)' if validate else 'OFF'}")
     print(
         f"Triton ref:   {'LIVE in-session run' if args.run_triton else f'DB {triton_db_path} ({len(triton_db_map)} rows)'}"
@@ -1319,15 +1337,18 @@ def main() -> int:
 
         meta = getattr(mod, "LIB_META", {})
         resolved_dtype = kernel_datatype(kname, args.datatype)
+        run_preset_str = "L" if kname in preset_l_kernels else args.preset
+        run_preset = Preset[run_preset_str]
+        preset_note = f", preset=L [forced]" if kname in preset_l_kernels else ""
         has_prep = hasattr(mod, "prepare_untimed")
         hook_note = "untimed+timed" if has_prep else "timed-only"
         print(
-            f"\n[{idx}/{len(kernels)}] {kname} ({resolved_dtype}, {hook_note}) -> "
+            f"\n[{idx}/{len(kernels)}] {kname} ({resolved_dtype}{preset_note}, {hook_note}) -> "
             f"{meta.get('library', '?')} [{meta.get('api', '?')}]",
             flush=True,
         )
 
-        bdata = bench.get_data(preset, resolved_dtype)
+        bdata = bench.get_data(run_preset, resolved_dtype)
         detected = detect_precision(bdata)
         if detected is not None:
             bdata = {
@@ -1341,13 +1362,13 @@ def main() -> int:
             print("  [triton] Running live Triton evaluation...", flush=True)
             triton_ms, triton_valid = _measure_triton_live(
                 bench,
-                preset=preset,
+                preset=run_preset,
                 resolved_dtype=resolved_dtype,
                 repeat=args.repeat,
                 validate=validate,
             )
         else:
-            triton_ms = triton_db_map.get((kname, resolved_dtype))
+            triton_ms = triton_db_map.get((kname, run_preset_str, resolved_dtype))
             triton_valid = True if triton_ms is not None else None
 
         library = meta.get("library", "")
@@ -1362,7 +1383,7 @@ def main() -> int:
             "reference_kind": reference_kind,
             "lib_module": mod.__name__,
             "has_untimed_hook": has_prep,
-            "preset": args.preset,
+            "preset": run_preset_str,
             "datatype": resolved_dtype,
             "library": meta.get("library", ""),
             "api": meta.get("api", ""),
@@ -1386,7 +1407,7 @@ def main() -> int:
                 bench,
                 bdata,
                 mod,
-                preset=preset,
+                preset=run_preset,
                 resolved_dtype=resolved_dtype,
                 warmup=warmup,
                 repeat=args.repeat,
@@ -1537,7 +1558,7 @@ def main() -> int:
                 "run": "",
                 "column": "lib",
                 "kernel": str(r["kernel"]),
-                "preset": args.preset,
+                "preset": str(r.get("preset") or args.preset),
                 "datatype": str(r.get("datatype") or args.datatype),
                 "median_ms": r.get("lib_median_ms"),
                 "validated": 1 if r.get("lib_validated") is True else 0,

@@ -28,6 +28,7 @@ cd "$REPO_ROOT"
 # Defaults
 # ==============================================================================
 KERNEL_FILE_ARG="my_kernels.txt"
+PRESET_L_FILE_ARG=""
 ROOFLINE_FILE_ARG="rooflining/benchmarks_my_kernels.txt"
 NUMBA_DB_ARG=""
 PRESET="XL"
@@ -60,6 +61,10 @@ OPTIONS:
 
   --file FILENAME         Kernel list file (in kernels_eval/ or direct path)
                           Default: my_kernels.txt
+
+  --preset-l-file FILE    Optional extra kernel list (same format as --file): any kernel
+                          listed here is ALWAYS executed with preset L across Triton,
+                          GPU Library comparison, and NCU roofline profiling.
 
   --roofline-file PATH    Benchmarks tuple file for rooflining/profile_roofline.sh
                           Default: rooflining/benchmarks_my_kernels.txt
@@ -124,6 +129,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --file)
             KERNEL_FILE_ARG="$2"
+            shift 2
+            ;;
+        --preset-l-file)
+            PRESET_L_FILE_ARG="$2"
             shift 2
             ;;
         --roofline-file)
@@ -222,6 +231,19 @@ elif [[ -f "$REPO_ROOT/kernels_eval/$KERNEL_FILE_ARG" ]]; then
 else
     echo "ERROR: Kernel file not found: '$KERNEL_FILE_ARG' (also checked kernels_eval/)." >&2
     exit 1
+fi
+
+# Resolve optional preset-L override file (same convention as --file)
+PRESET_L_FILE=""
+if [[ -n "$PRESET_L_FILE_ARG" ]]; then
+    if [[ -f "$PRESET_L_FILE_ARG" ]]; then
+        PRESET_L_FILE="$(cd "$(dirname "$PRESET_L_FILE_ARG")" && pwd)/$(basename "$PRESET_L_FILE_ARG")"
+    elif [[ -f "$REPO_ROOT/kernels_eval/$PRESET_L_FILE_ARG" ]]; then
+        PRESET_L_FILE="$REPO_ROOT/kernels_eval/$PRESET_L_FILE_ARG"
+    else
+        echo "ERROR: Preset-L kernel file not found: '$PRESET_L_FILE_ARG' (also checked kernels_eval/)." >&2
+        exit 1
+    fi
 fi
 
 # Resolve roofline benchmarks file
@@ -328,6 +350,7 @@ print_run_metadata() {
     fi
     echo "UV venv:        ${UV_PROJECT_ENVIRONMENT:-default} | CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-all}"
     echo "Kernel file:    $KERNEL_FILE"
+    echo "Preset-L file:  ${PRESET_L_FILE:-<none>}"
     echo "Roofline file:  $ROOFLINE_FILE"
     echo "Numba DB:       ${NUMBA_DB:-<none / skipped>}"
     echo "Preset / Dtype: $PRESET / $DATATYPE"
@@ -365,6 +388,7 @@ SYSINFO_ARGS=(
     --config "repeat=${REPS}"
     --config "timeout_s=${TIMEOUT}"
     --config "kernel_file=${KERNEL_FILE}"
+    --config "preset_l_file=${PRESET_L_FILE:-none}"
     --config "roofline_file=${ROOFLINE_FILE}"
     --config "numba_db=${NUMBA_DB:-none}"
     --config "clean_triton_db=${CLEAN_TRITON_DB}"
@@ -408,13 +432,18 @@ if [[ "$SKIP_TRITON" -eq 0 ]]; then
         echo "    Removing pre-existing $TRITON_DB (--clean-triton-db)"
         rm -f "$TRITON_DB"
     fi
+    TRITON_ARGS=(
+        --file "$KERNEL_FILE"
+        -p "$PRESET"
+        -d "$DATATYPE"
+        -r "$REPS"
+        -t "$TIMEOUT"
+    )
+    if [[ -n "$PRESET_L_FILE" ]]; then
+        TRITON_ARGS+=(--preset-l-file "$PRESET_L_FILE")
+    fi
     set +e
-    ./triton_eval.sh \
-        --file "$KERNEL_FILE" \
-        -p "$PRESET" \
-        -d "$DATATYPE" \
-        -r "$REPS" \
-        -t "$TIMEOUT" \
+    ./triton_eval.sh "${TRITON_ARGS[@]}" \
         2>&1 | tee "${LOG_DIR}/01_triton_eval.log"
     RC_TRITON="${PIPESTATUS[0]}"
     set -e
@@ -455,6 +484,9 @@ if [[ "$SKIP_LIB" -eq 0 ]]; then
         --out-dir "$LIB_DIR"
         --canon-db "$LIB_DB"
     )
+    if [[ -n "$PRESET_L_FILE" ]]; then
+        LIB_ARGS+=(--preset-l-file "$PRESET_L_FILE")
+    fi
     if [[ "$LIB_RUN_TRITON" -eq 1 ]]; then
         LIB_ARGS+=(--run-triton)
     elif [[ -f "$TRITON_DB" ]]; then
@@ -544,6 +576,9 @@ if [[ "$SKIP_ROOFLINE" -eq 0 ]]; then
     )
     if [[ -f "$TRITON_DB" ]]; then
         ROOFLINE_ENV+=("CANON_DB=${TRITON_DB}")
+    fi
+    if [[ -n "$PRESET_L_FILE" ]]; then
+        ROOFLINE_ENV+=("PRESET_L_FILE=${PRESET_L_FILE}")
     fi
     set +e
     env "${ROOFLINE_ENV[@]}" ./rooflining/profile_roofline.sh "$ROOFLINE_FILE" \

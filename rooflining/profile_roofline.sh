@@ -159,6 +159,7 @@ echo "Validated $TOTAL_COUNT benchmark entries in $BENCHMARKS_FILE (explicit=$EX
 
 FRAMEWORK="${FRAMEWORK:-triton}"          # Tag recorded in metadata (can be extended for lib baselines later)
 PRESET="${PRESET:-XL}"                    # Preset XL gives large, GPU-saturating workloads (override with PRESET=M/L/S)
+PRESET_L_FILE="${PRESET_L_FILE:-}"        # Optional kernel list: kernels listed here always profile at preset L
 DTYPE="${DTYPE:-fp32-if-allowed}"         # float32 where allowed, else float64 for fp64-only kernels
 CYCLES="${CYCLES:-1}"                     # Explicit mode: number of full subkernel cycles to capture (default: 1)
 LAUNCH_SKIP="${LAUNCH_SKIP:-0}"           # Explicit mode: matching launches to skip before capturing (default: 0)
@@ -173,7 +174,33 @@ mkdir -p "$OUT_DIR"
 PROFILE_LOG="${OUT_DIR}/profiled_kernels.log"
 : > "$PROFILE_LOG"
 echo "# Profiled kernels log — $(date -Iseconds)" >> "$PROFILE_LOG"
-echo "# Input file: $BENCHMARKS_FILE (framework=$FRAMEWORK, preset=$PRESET, dtype=$DTYPE, timing_repeats=$TIMING_REPEATS, run_repeats=$RUN_REPEATS, cycles=$CYCLES, samples_per_kernel=$NCU_SAMPLES_PER_KERNEL)" >> "$PROFILE_LOG"
+echo "# Input file: $BENCHMARKS_FILE (framework=$FRAMEWORK, preset=$PRESET, preset_l_file=${PRESET_L_FILE:-none}, dtype=$DTYPE, timing_repeats=$TIMING_REPEATS, run_repeats=$RUN_REPEATS, cycles=$CYCLES, samples_per_kernel=$NCU_SAMPLES_PER_KERNEL)" >> "$PROFILE_LOG"
+
+# Load optional preset-L override set (kernels that always profile at preset L)
+declare -A PRESET_L_SET=()
+if [[ -n "$PRESET_L_FILE" ]]; then
+    _plf_resolved=""
+    for _cand in \
+        "$PRESET_L_FILE" \
+        "$ORIG_PWD/$PRESET_L_FILE" \
+        "$SUBMIT_DIR/$PRESET_L_FILE" \
+        "$REPO_ROOT/kernels_eval/$PRESET_L_FILE" \
+        "$REPO_ROOT/$PRESET_L_FILE"; do
+        if [[ -f "$_cand" ]]; then
+            _plf_resolved="$(cd "$(dirname "$_cand")" && pwd)/$(basename "$_cand")"
+            break
+        fi
+    done
+    if [[ -z "$_plf_resolved" ]]; then
+        echo "ERROR: PRESET_L_FILE not found: '$PRESET_L_FILE'." >&2
+        exit 1
+    fi
+    while IFS= read -r _lk; do
+        _lk="$(trim_ws "${_lk%%#*}")"
+        [[ -n "$_lk" ]] && PRESET_L_SET["$_lk"]=1
+    done < "$_plf_resolved"
+    echo "Preset-L override file: $_plf_resolved (${#PRESET_L_SET[@]} kernel(s) forced to L)"
+fi
 
 # ==============================================================================
 # 2. Load CUDA Module (provides `ncu`) & Verify
@@ -266,8 +293,15 @@ for entry in "${BENCHMARKS[@]}"; do
     META_FILE="${OUT_DIR}/${kernel}.meta.json"
     DISCOVER_JSON="${OUT_DIR}/${kernel}.discovered.json"
 
+    KERNEL_PRESET="$PRESET"
+    _preset_note=""
+    if [[ -n "${PRESET_L_SET[$kernel]+x}" ]]; then
+        KERNEL_PRESET="L"
+        _preset_note=" [forced by PRESET_L_FILE]"
+    fi
+
     echo "=================================================================="
-    echo "[$(date +%H:%M:%S)] Benchmark: $kernel (framework=$FRAMEWORK, preset=$PRESET, dtype=$DTYPE)"
+    echo "[$(date +%H:%M:%S)] Benchmark: $kernel (framework=$FRAMEWORK, preset=${KERNEL_PRESET}${_preset_note}, dtype=$DTYPE)"
 
     DISCOVERY_MODE="explicit"
     SUBKERNEL_WEIGHTS_JSON="{}"
@@ -282,7 +316,7 @@ for entry in "${BENCHMARKS[@]}"; do
         if ! uv run python "$DISCOVER_SCRIPT" \
             -b "$kernel" \
             -f "$FRAMEWORK" \
-            -p "$PRESET" \
+            -p "$KERNEL_PRESET" \
             -d "$DTYPE" \
             --timing-repeats "$TIMING_REPEATS" \
             --stats-only \
@@ -311,7 +345,7 @@ for entry in "${BENCHMARKS[@]}"; do
             uv run hpcagent-bench run-framework \
                 -f "$FRAMEWORK" \
                 -b "$kernel" \
-                -p "$PRESET" \
+                -p "$KERNEL_PRESET" \
                 -d "$DTYPE" \
                 -r "$RUN_REPEATS"; then
             record_failure "$kernel" "$DISCOVERY_MODE" "Pass 2 ncu run failed"
@@ -342,7 +376,7 @@ for entry in "${BENCHMARKS[@]}"; do
         if ! uv run python "$DISCOVER_SCRIPT" \
             -b "$kernel" \
             -f "$FRAMEWORK" \
-            -p "$PRESET" \
+            -p "$KERNEL_PRESET" \
             -d "$DTYPE" \
             --timing-repeats "$TIMING_REPEATS" \
             --samples-per-kernel "$NCU_SAMPLES_PER_KERNEL" \
@@ -414,7 +448,7 @@ print(json.dumps(d["subkernel_weights"]))
                 uv run hpcagent-bench run-framework \
                     -f "$FRAMEWORK" \
                     -b "$kernel" \
-                    -p "$PRESET" \
+                    -p "$KERNEL_PRESET" \
                     -d "$DTYPE" \
                     -r "$RUN_REPEATS"; then
                 record_failure "$kernel" "$DISCOVERY_MODE" "Pass 2 ncu run failed (group $g_idx)"
@@ -468,7 +502,7 @@ PY
     fi
 
     # Write sidecar metadata merging Pass 1 stats/discovery with ncu manifest
-    uv run python - "$META_FILE" "$DISCOVER_JSON" "$kernel" "$FRAMEWORK" "$PRESET" "$DTYPE" "$DISCOVERY_MODE" "$CYCLES" "${SUBKERNELS[@]}" <<'PY'
+    uv run python - "$META_FILE" "$DISCOVER_JSON" "$kernel" "$FRAMEWORK" "$KERNEL_PRESET" "$DTYPE" "$DISCOVERY_MODE" "$CYCLES" "${SUBKERNELS[@]}" <<'PY'
 import json, sys
 
 meta_path, disc_path, bench, impl, preset, dtype, mode, cycles = sys.argv[1:9]
