@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # Unified end-to-end evaluation pipeline for HPCAgent-Bench Triton kernels:
+#   0. Captures full GPU/CPU/software/Slurm/Git system metadata for an Artifact Appendix
+#      (`system_info.md` + `system_info.json`, plus any sibling Numba system info)
 #   1. Runs Triton evaluation (`./triton_eval.sh`)
-#   2. Merges results with a Numba canon DB (`--numba-db`) & plots Triton vs. Numba speedups
-#   3. Runs Nsight Compute roofline profiling & plotting (`./rooflining/profile_roofline.sh`)
+#   2. Runs GPU library reference comparison (`./lib_references/lib_compare_eval.sh`),
+#      writing `lib_<P>_<D>.db` and the combined Numba + Triton + Lib speedup plot
+#   3. Merges Triton, Lib, and Numba canon DBs (`--numba-db`) into `merged_<P>_<D>.db`
+#      (falling back to Triton-only speedup plot when `--skip-lib` is set)
+#   4. Runs Nsight Compute roofline profiling & plotting (`./rooflining/profile_roofline.sh`)
 #      using the freshly generated Triton DB
-#   4. Runs GPU library reference comparison (`./lib_references/lib_compare_eval.sh`)
-#   5. Zips all outputs, databases, plots, NCU reports, and logs into one archive
+#   5. Writes manifest and zips all outputs, databases, plots, NCU reports, system info, and logs
 #
 # Run inside a GPU allocation (e.g. `srun --gpus 5060ti:1 --pty -A dphpc -t 120 bash --login`):
 #   ./run_full_eval.sh --numba-db results/numba_XL_fp32-if-allowed.db
 
 set -uo pipefail
+ORIG_CMD="$0 $*"
 
 # ==============================================================================
 # Resolve Repository Root
@@ -294,7 +299,11 @@ else
 fi
 
 TRITON_DB="${REPO_ROOT}/results/triton_${PRESET}_${DATATYPE}.db"
+LIB_DB="${LIB_DIR}/lib_${PRESET}_${DATATYPE}.db"
 MERGED_DB="${DB_DIR}/merged_${PRESET}_${DATATYPE}.db"
+COMBINED_PLOT_PDF="${PLOT_DIR}/speedups_${PRESET}_${DATATYPE}.pdf"
+SYSINFO_MD="${RUN_DIR}/system_info.md"
+SYSINFO_JSON="${RUN_DIR}/system_info.json"
 MASTER_LOG="${LOG_DIR}/00_pipeline.log"
 
 # Mirror all pipeline stdout/stderr into the master log file
@@ -336,17 +345,65 @@ print_run_metadata
 echo "=============================================================================="
 echo
 
+RC_SYSINFO="SKIPPED"
 RC_TRITON="SKIPPED"
+RC_LIB="SKIPPED"
 RC_MERGE="SKIPPED"
 RC_ROOFLINE="SKIPPED"
-RC_LIB="SKIPPED"
 ANY_FAIL=0
+
+# ==============================================================================
+# Step 0: Collect System & Environment Information (Artifact Appendix Source)
+# ==============================================================================
+echo ">>> [Step 0/5] Collecting system & environment metadata (Artifact Appendix)..."
+SYSINFO_ARGS=(
+    --role "GPU Evaluation (Triton + GPU Libraries + NCU Roofline)"
+    --repo-dir "$REPO_ROOT"
+    --command "$ORIG_CMD"
+    --config "preset=${PRESET}"
+    --config "datatype=${DATATYPE}"
+    --config "repeat=${REPS}"
+    --config "timeout_s=${TIMEOUT}"
+    --config "kernel_file=${KERNEL_FILE}"
+    --config "roofline_file=${ROOFLINE_FILE}"
+    --config "numba_db=${NUMBA_DB:-none}"
+    --config "clean_triton_db=${CLEAN_TRITON_DB}"
+    --config "lib_run_triton=${LIB_RUN_TRITON}"
+    --config "rebuild_libs=${REBUILD_LIBS}"
+    --out-md "$SYSINFO_MD"
+    --out-json "$SYSINFO_JSON"
+)
+set +e
+if command -v uv >/dev/null 2>&1; then
+    uv run python "${REPO_ROOT}/scripts/collect_system_info.py" "${SYSINFO_ARGS[@]}" \
+        2>&1 | tee "${LOG_DIR}/00_system_info.log"
+    RC_SYSINFO="${PIPESTATUS[0]}"
+else
+    python3 "${REPO_ROOT}/scripts/collect_system_info.py" "${SYSINFO_ARGS[@]}" \
+        2>&1 | tee "${LOG_DIR}/00_system_info.log"
+    RC_SYSINFO="${PIPESTATUS[0]}"
+fi
+set -e
+if [[ "$RC_SYSINFO" -ne 0 ]]; then
+    echo "[WARN] Step 0 (collect_system_info.py) exited with status $RC_SYSINFO."
+fi
+# If the Numba baseline run saved sibling *_system_info.{md,json} next to NUMBA_DB, bundle them too
+if [[ -n "$NUMBA_DB" ]]; then
+    _numba_stem="${NUMBA_DB%.db}"
+    for _ext in md json; do
+        if [[ -f "${_numba_stem}_system_info.${_ext}" ]]; then
+            cp -f "${_numba_stem}_system_info.${_ext}" "${RUN_DIR}/numba_system_info.${_ext}"
+            echo "    Bundled Numba system info -> ${RUN_DIR}/numba_system_info.${_ext}"
+        fi
+    done
+fi
+echo
 
 # ==============================================================================
 # Step 1: Triton Evaluation
 # ==============================================================================
 if [[ "$SKIP_TRITON" -eq 0 ]]; then
-    echo ">>> [Step 1/4] Running Triton evaluation (triton_eval.sh)..."
+    echo ">>> [Step 1/5] Running Triton evaluation (triton_eval.sh)..."
     if [[ "$CLEAN_TRITON_DB" -eq 1 && -f "$TRITON_DB" ]]; then
         echo "    Removing pre-existing $TRITON_DB (--clean-triton-db)"
         rm -f "$TRITON_DB"
@@ -375,7 +432,7 @@ if [[ "$SKIP_TRITON" -eq 0 ]]; then
         fi
     done
 else
-    echo ">>> [Step 1/4] Skipping Triton evaluation (--skip-triton); reusing $TRITON_DB"
+    echo ">>> [Step 1/5] Skipping Triton evaluation (--skip-triton); reusing $TRITON_DB"
 fi
 
 if [[ -f "$TRITON_DB" ]]; then
@@ -386,31 +443,84 @@ fi
 echo
 
 # ==============================================================================
-# Step 2: Merge with Numba DB & Plot Triton vs. Numba Speedups
+# Step 2: GPU Library Reference Comparison + Combined Speedup Plot
+# ==============================================================================
+if [[ "$SKIP_LIB" -eq 0 ]]; then
+    echo ">>> [Step 2/5] Running GPU library comparison (lib_references/lib_compare_eval.sh)..."
+    LIB_ARGS=(
+        --file "$KERNEL_FILE"
+        -p "$PRESET"
+        -d "$DATATYPE"
+        -r "$REPS"
+        --out-dir "$LIB_DIR"
+        --canon-db "$LIB_DB"
+    )
+    if [[ "$LIB_RUN_TRITON" -eq 1 ]]; then
+        LIB_ARGS+=(--run-triton)
+    elif [[ -f "$TRITON_DB" ]]; then
+        LIB_ARGS+=(--triton-db "$TRITON_DB")
+    fi
+    if [[ -n "$NUMBA_DB" && "$SKIP_MERGE" -eq 0 ]]; then
+        LIB_ARGS+=(--numba-db "$NUMBA_DB" --combined-plot-out "$COMBINED_PLOT_PDF")
+    fi
+    if [[ "$REBUILD_LIBS" -eq 1 ]]; then
+        LIB_ARGS+=(--rebuild)
+    fi
+
+    set +e
+    ./lib_references/lib_compare_eval.sh "${LIB_ARGS[@]}" \
+        2>&1 | tee "${LOG_DIR}/02_lib_compare.log"
+    RC_LIB="${PIPESTATUS[0]}"
+    set -e
+    if [[ "$RC_LIB" -ne 0 ]]; then
+        echo "[WARN] Step 2 (lib_compare_eval.sh) exited with status $RC_LIB."
+        ANY_FAIL=1
+    fi
+    if [[ -f "$LIB_DB" ]]; then
+        cp -f "$LIB_DB" "${DB_DIR}/lib_${PRESET}_${DATATYPE}.db"
+    fi
+else
+    echo ">>> [Step 2/5] Skipping GPU library comparison (--skip-lib)."
+fi
+echo
+
+# ==============================================================================
+# Step 3: Merge Canon DBs (Triton + Lib + Numba) & Ensure Speedup Plot Exists
 # ==============================================================================
 if [[ "$SKIP_MERGE" -eq 0 ]]; then
-    echo ">>> [Step 2/4] Merging Triton DB with Numba DB & plotting speedups..."
+    echo ">>> [Step 3/5] Merging Triton + Lib + Numba DBs..."
     if [[ ! -f "$TRITON_DB" ]]; then
         echo "[ERROR] Cannot merge: Triton DB '$TRITON_DB' is missing."
         RC_MERGE=1
         ANY_FAIL=1
     else
         cp -f "$NUMBA_DB" "${DB_DIR}/$(basename "$NUMBA_DB")"
+        MERGE_INPUTS=("$TRITON_DB")
+        if [[ -f "$LIB_DB" ]]; then
+            MERGE_INPUTS+=("$LIB_DB")
+        fi
+        MERGE_INPUTS+=("$NUMBA_DB")
+
         set +e
         {
-            ./data.sh merge --force "$MERGED_DB" "$TRITON_DB" "$NUMBA_DB" &&
+            ./data.sh merge --force "$MERGED_DB" "${MERGE_INPUTS[@]}" &&
             ./data.sh info "$MERGED_DB" &&
-            uv run hpcagent-bench plot kernel-speedups \
-                --canon-db "$MERGED_DB" \
-                --canon-columns triton \
-                --baseline numba \
-                --tag-file "$KERNEL_FILE" \
-                --out "${PLOT_DIR}/speedups_${PRESET}_${DATATYPE}.pdf"
-        } 2>&1 | tee "${LOG_DIR}/02_merge_and_plot.log"
+            if [[ ! -f "$COMBINED_PLOT_PDF" ]]; then
+                echo "    Combined Numba+Triton+Lib plot not generated in Step 2; plotting Triton vs. Numba..."
+                uv run hpcagent-bench plot kernel-speedups \
+                    --canon-db "$MERGED_DB" \
+                    --canon-columns triton \
+                    --baseline numba \
+                    --tag-file "$KERNEL_FILE" \
+                    --out "$COMBINED_PLOT_PDF"
+            else
+                echo "    Combined Numba (1x) + Triton + GPU Library/CUDA speedup plot -> $COMBINED_PLOT_PDF"
+            fi
+        } 2>&1 | tee "${LOG_DIR}/03_merge_and_plot.log"
         RC_MERGE="${PIPESTATUS[0]}"
         set -e
         if [[ "$RC_MERGE" -ne 0 ]]; then
-            echo "[WARN] Step 2 (merge & speedup plot) exited with status $RC_MERGE."
+            echo "[WARN] Step 3 (merge & speedup plot) exited with status $RC_MERGE."
             ANY_FAIL=1
         else
             # Also sync merged DB to results/ for convenience
@@ -418,15 +528,15 @@ if [[ "$SKIP_MERGE" -eq 0 ]]; then
         fi
     fi
 else
-    echo ">>> [Step 2/4] Skipping Numba DB merge & speedup plot."
+    echo ">>> [Step 3/5] Skipping Numba DB merge & speedup plot."
 fi
 echo
 
 # ==============================================================================
-# Step 3: Nsight Compute Roofline Profiling & Plotting (Using Triton DB)
+# Step 4: Nsight Compute Roofline Profiling & Plotting (Using Triton DB)
 # ==============================================================================
 if [[ "$SKIP_ROOFLINE" -eq 0 ]]; then
-    echo ">>> [Step 3/4] Running NCU roofline profiling (rooflining/profile_roofline.sh)..."
+    echo ">>> [Step 4/5] Running NCU roofline profiling (rooflining/profile_roofline.sh)..."
     ROOFLINE_ENV=(
         "PRESET=${PRESET}"
         "DTYPE=${DATATYPE}"
@@ -437,50 +547,15 @@ if [[ "$SKIP_ROOFLINE" -eq 0 ]]; then
     fi
     set +e
     env "${ROOFLINE_ENV[@]}" ./rooflining/profile_roofline.sh "$ROOFLINE_FILE" \
-        2>&1 | tee "${LOG_DIR}/03_roofline.log"
+        2>&1 | tee "${LOG_DIR}/04_roofline.log"
     RC_ROOFLINE="${PIPESTATUS[0]}"
     set -e
     if [[ "$RC_ROOFLINE" -ne 0 ]]; then
-        echo "[WARN] Step 3 (profile_roofline.sh) exited with status $RC_ROOFLINE."
+        echo "[WARN] Step 4 (profile_roofline.sh) exited with status $RC_ROOFLINE."
         ANY_FAIL=1
     fi
 else
-    echo ">>> [Step 3/4] Skipping roofline profiling (--skip-roofline)."
-fi
-echo
-
-# ==============================================================================
-# Step 4: GPU Library Reference Comparison
-# ==============================================================================
-if [[ "$SKIP_LIB" -eq 0 ]]; then
-    echo ">>> [Step 4/4] Running GPU library comparison (lib_references/lib_compare_eval.sh)..."
-    LIB_ARGS=(
-        --file "$KERNEL_FILE"
-        -p "$PRESET"
-        -d "$DATATYPE"
-        -r "$REPS"
-        --out-dir "$LIB_DIR"
-    )
-    if [[ "$LIB_RUN_TRITON" -eq 1 ]]; then
-        LIB_ARGS+=(--run-triton)
-    elif [[ -f "$TRITON_DB" ]]; then
-        LIB_ARGS+=(--triton-db "$TRITON_DB")
-    fi
-    if [[ "$REBUILD_LIBS" -eq 1 ]]; then
-        LIB_ARGS+=(--rebuild)
-    fi
-
-    set +e
-    ./lib_references/lib_compare_eval.sh "${LIB_ARGS[@]}" \
-        2>&1 | tee "${LOG_DIR}/04_lib_compare.log"
-    RC_LIB="${PIPESTATUS[0]}"
-    set -e
-    if [[ "$RC_LIB" -ne 0 ]]; then
-        echo "[WARN] Step 4 (lib_compare_eval.sh) exited with status $RC_LIB."
-        ANY_FAIL=1
-    fi
-else
-    echo ">>> [Step 4/4] Skipping GPU library comparison (--skip-lib)."
+    echo ">>> [Step 4/5] Skipping roofline profiling (--skip-roofline)."
 fi
 echo
 
@@ -498,12 +573,18 @@ MANIFEST_FILE="${RUN_DIR}/manifest.txt"
         echo "Git commit:     $(git rev-parse HEAD 2>/dev/null || echo 'unknown')"
         echo "Git dirty:      $(git status --porcelain 2>/dev/null | wc -l) modified/untracked path(s)"
     fi
+    echo "System info:    $SYSINFO_MD (+ $SYSINFO_JSON)"
+    if [[ -f "${RUN_DIR}/numba_system_info.md" ]]; then
+        echo "Numba sysinfo:  ${RUN_DIR}/numba_system_info.md (+ .json)"
+    fi
+    echo "Speedup plot:   $COMBINED_PLOT_PDF"
     echo ""
     echo "Step Exit Codes:"
+    echo "  0. System info:    $RC_SYSINFO"
     echo "  1. Triton eval:    $RC_TRITON"
-    echo "  2. Merge & plot:   $RC_MERGE"
-    echo "  3. Roofline:       $RC_ROOFLINE"
-    echo "  4. Lib compare:    $RC_LIB"
+    echo "  2. Lib compare:    $RC_LIB"
+    echo "  3. Merge & plot:   $RC_MERGE"
+    echo "  4. Roofline:       $RC_ROOFLINE"
 } > "$MANIFEST_FILE"
 
 echo ">>> [Step 5/5] Creating zip archive -> $ZIP_OUT"
@@ -536,10 +617,11 @@ echo
 echo "=============================================================================="
 echo "Pipeline Summary"
 echo "=============================================================================="
+echo "  0. System info:    $RC_SYSINFO -> $SYSINFO_MD (+ .json)"
 echo "  1. Triton eval:    $RC_TRITON"
-echo "  2. Merge & plot:   $RC_MERGE"
-echo "  3. Roofline:       $RC_ROOFLINE"
-echo "  4. Lib compare:    $RC_LIB"
+echo "  2. Lib compare:    $RC_LIB"
+echo "  3. Merge & plot:   $RC_MERGE -> $COMBINED_PLOT_PDF"
+echo "  4. Roofline:       $RC_ROOFLINE"
 echo "  5. Zip archive:    $RC_ZIP -> $ZIP_OUT"
 if [[ -f "$ZIP_OUT" ]]; then
     echo "  Archive size:      $(du -h "$ZIP_OUT" | cut -f1)"

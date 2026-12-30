@@ -22,6 +22,7 @@
 # using data.sh before plotting.
 
 set -euo pipefail
+ORIG_CMD="$0 $*"
 
 # Default values
 KERNEL_FILE_ARG=""
@@ -224,6 +225,227 @@ echo
 
 mkdir -p "$RESULTS_DIR" "$LOG_DIR"
 
+# ---- Collect System & Environment Information (Artifact Appendix Source) ----
+# Self-contained (no external repo script required on the standalone CPU cluster).
+SYSINFO_MD="${RESULTS_DIR}/numba_${PRESET}_${DATATYPE}_system_info.md"
+SYSINFO_JSON="${RESULTS_DIR}/numba_${PRESET}_${DATATYPE}_system_info.json"
+python - "$SYSINFO_MD" "$SYSINFO_JSON" "$ORIG_CMD" "$KERNEL_FILE" "${#KERNELS[@]}" "$PRESET" "$DATATYPE" "$REPS" "$TIMEOUT" "$CANON_DB" <<'PY'
+import datetime, json, os, pathlib, platform, re, resource, shutil, socket, subprocess, sys
+from importlib import metadata
+
+out_md, out_json, orig_cmd, kernel_file, n_kernels, preset, datatype, reps, timeout_s, canon_db = sys.argv[1:11]
+
+
+def run(cmd, timeout=10.0):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout, check=False)
+        out = (p.stdout or "").strip()
+        return out if p.returncode == 0 and out else None
+    except Exception:
+        return None
+
+
+def read_text(path):
+    try:
+        return pathlib.Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        return None
+
+
+os_rel = {}
+for ln in (read_text("/etc/os-release") or "").splitlines():
+    if "=" in ln and not ln.startswith("#"):
+        k, v = ln.split("=", 1)
+        os_rel[k.strip()] = v.strip().strip('"')
+
+cpu = {"architecture": platform.machine(), "logical_cpus_total": os.cpu_count()}
+try:
+    aff = sorted(os.sched_getaffinity(0))
+    cpu["affinity_cpu_count"] = len(aff)
+    cpu["affinity_cpus"] = aff
+except Exception:
+    pass
+lscpu_raw = run(["lscpu"])
+if lscpu_raw:
+    parsed = {}
+    for ln in lscpu_raw.splitlines():
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            parsed[k.strip()] = v.strip()
+    cpu["lscpu"] = parsed
+    for src, dst in (
+        ("Model name", "model_name"),
+        ("Vendor ID", "vendor_id"),
+        ("Socket(s)", "sockets"),
+        ("Core(s) per socket", "cores_per_socket"),
+        ("Thread(s) per core", "threads_per_core"),
+        ("NUMA node(s)", "numa_nodes"),
+        ("CPU max MHz", "cpu_max_mhz"),
+        ("CPU min MHz", "cpu_min_mhz"),
+        ("L1d cache", "l1d_cache"),
+        ("L1i cache", "l1i_cache"),
+        ("L2 cache", "l2_cache"),
+        ("L3 cache", "l3_cache"),
+    ):
+        if src in parsed:
+            cpu[dst] = parsed[src]
+    if "Flags" in parsed:
+        flags = set(parsed["Flags"].split())
+        cpu["isa_extensions"] = [
+            f for f in ("sse4_2", "avx", "avx2", "fma", "f16c", "avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512_bf16", "amx_tile", "asimd", "sve", "sve2")
+            if f in flags
+        ]
+gov = read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+if gov:
+    cpu["cpufreq_governor"] = gov
+boost = read_text("/sys/devices/system/cpu/cpufreq/boost")
+if boost is not None:
+    cpu["cpufreq_boost"] = boost
+numa_show = run(["numactl", "--show"])
+if numa_show:
+    cpu["numactl_show"] = numa_show
+
+mem = {}
+meminfo = read_text("/proc/meminfo") or ""
+for key in ("MemTotal", "MemAvailable", "SwapTotal", "HugePages_Total", "Hugepagesize"):
+    m = re.search(rf"^{key}:\s*(.+)$", meminfo, re.MULTILINE)
+    if m:
+        mem[key] = m.group(1).strip()
+if "MemTotal" in mem:
+    m_kb = re.match(r"(\d+)\s*kB", mem["MemTotal"])
+    if m_kb:
+        mem["mem_total_gib"] = round(int(m_kb.group(1)) / (1024 * 1024), 2)
+
+tools = {}
+for name, cmd in (
+    ("gcc", ["gcc", "--version"]),
+    ("g++", ["g++", "--version"]),
+    ("clang", ["clang", "--version"]),
+    ("ldd_glibc", ["ldd", "--version"]),
+):
+    if shutil.which(cmd[0]):
+        o = run(cmd)
+        if o:
+            tools[name] = o.splitlines()[0].strip()
+if os.environ.get("LOADEDMODULES"):
+    tools["loaded_modules"] = os.environ["LOADEDMODULES"].split(":")
+
+all_pkgs = {}
+for dist in metadata.distributions():
+    n = (dist.metadata.get("Name") or "").strip()
+    if n:
+        all_pkgs[n] = dist.version
+lower_pkgs = {k.lower(): (k, v) for k, v in all_pkgs.items()}
+key_pkgs = {}
+for pkg in ("hpcagent-bench", "numba", "llvmlite", "numpy", "scipy", "pandas", "matplotlib", "cython", "tbb"):
+    if pkg in lower_pkgs:
+        key_pkgs[lower_pkgs[pkg][0]] = lower_pkgs[pkg][1]
+
+env_vars = {
+    k: v for k, v in sorted(os.environ.items())
+    if k in ("CC", "CXX", "PYTHONHASHSEED")
+    or k.startswith(("OMP_", "MKL_", "OPENBLAS_", "NUMBA_", "HPCAGENT_BENCH_", "TBB_"))
+}
+try:
+    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+    fmt = lambda v: "unlimited" if v == resource.RLIM_INFINITY else f"{v // 1024} KiB"
+    env_vars["ulimit_stack"] = f"soft={fmt(soft)}, hard={fmt(hard)}"
+except Exception:
+    pass
+
+slurm = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("SLURM_", "SLURMD_"))}
+
+payload = {
+    "schema": "hpcagent-bench-artifact-system-info-v1",
+    "role": "CPU Baseline (Numba)",
+    "timestamp_local": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    "hostname": socket.getfqdn(),
+    "command": orig_cmd,
+    "run_config": {
+        "framework": "numba",
+        "kernel_file": kernel_file,
+        "kernel_count": int(n_kernels),
+        "preset": preset,
+        "datatype": datatype,
+        "repeat": int(reps),
+        "timeout_s": int(timeout_s),
+        "canon_db": canon_db,
+    },
+    "os": {
+        "system": platform.system(),
+        "kernel": platform.uname().release,
+        "uname": " ".join(platform.uname()),
+        "pretty_name": os_rel.get("PRETTY_NAME", platform.platform()),
+    },
+    "slurm": slurm,
+    "cpu": cpu,
+    "memory": mem,
+    "compilers_and_tools": tools,
+    "python": {
+        "executable": sys.executable,
+        "version": sys.version.replace("\n", " "),
+        "key_packages": key_pkgs,
+        "installed_package_count": len(all_pkgs),
+        "all_packages": dict(sorted(all_pkgs.items(), key=lambda kv: kv[0].lower())),
+    },
+    "environment_variables": env_vars,
+}
+
+pathlib.Path(out_json).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+md = [
+    "# System & Environment Information — CPU Baseline (Numba) (Artifact Appendix Source)",
+    "",
+    "## 1. Execution & Provenance",
+    f"- **Timestamp (Local / UTC):** `{payload['timestamp_local']}` / `{payload['timestamp_utc']}`",
+    f"- **Host / FQDN:** `{payload['hostname']}`",
+    f"- **Command:** `{orig_cmd}`",
+    f"- **Run Config:** preset=`{preset}`, datatype=`{datatype}`, repeat=`{reps}`, timeout=`{timeout_s}s`, kernels=`{n_kernels}` (`{kernel_file}`), db=`{canon_db}`",
+]
+if slurm:
+    md += ["", "## 2. Slurm Allocation"]
+    for k in ("SLURM_JOB_ID", "SLURM_JOB_NAME", "SLURM_JOB_PARTITION", "SLURM_JOB_ACCOUNT", "SLURM_NODELIST", "SLURMD_NODENAME", "SLURM_NTASKS", "SLURM_CPUS_PER_TASK", "SLURM_MEM_PER_CPU", "SLURM_MEM_PER_NODE"):
+        if k in slurm:
+            md.append(f"- `{k}`: `{slurm[k]}`")
+md += [
+    "",
+    "## 3. CPU & Host Memory",
+    f"- **Architecture:** `{cpu.get('architecture', '?')}`",
+    f"- **CPU Model:** `{cpu.get('model_name', '?')}`",
+    f"- **Topology:** sockets=`{cpu.get('sockets', '?')}`, cores/socket=`{cpu.get('cores_per_socket', '?')}`, threads/core=`{cpu.get('threads_per_core', '?')}`, logical CPUs=`{cpu.get('logical_cpus_total', '?')}`, NUMA nodes=`{cpu.get('numa_nodes', '?')}`",
+]
+if "affinity_cpu_count" in cpu:
+    aff = cpu["affinity_cpus"]
+    md.append(f"- **Process CPU Affinity:** `{cpu['affinity_cpu_count']}` core(s) (`{aff[:12]}...`)" if len(aff) > 12 else f"- **Process CPU Affinity:** `{cpu['affinity_cpu_count']}` core(s) (`{aff}`)")
+if any(k in cpu for k in ("l1d_cache", "l1i_cache", "l2_cache", "l3_cache")):
+    md.append(f"- **Caches:** L1d=`{cpu.get('l1d_cache', '?')}`, L1i=`{cpu.get('l1i_cache', '?')}`, L2=`{cpu.get('l2_cache', '?')}`, L3=`{cpu.get('l3_cache', '?')}`")
+if cpu.get("isa_extensions"):
+    md.append(f"- **SIMD / ISA Extensions:** `{', '.join(cpu['isa_extensions'])}`")
+if mem:
+    md.append(f"- **Host RAM:** `{mem.get('mem_total_gib', '?')} GiB` (`MemTotal={mem.get('MemTotal', '?')}`)")
+md += [
+    "",
+    "## 4. Operating System, Compilers & Python Stack",
+    f"- **OS:** `{payload['os']['pretty_name']}`",
+    f"- **Kernel:** `{payload['os']['kernel']}`",
+]
+for k, v in tools.items():
+    md.append(f"- **{k}:** `{', '.join(v) if isinstance(v, list) else v}`")
+md.append(f"- **Python:** `{payload['python']['version']}` (`{payload['python']['executable']}`)")
+if key_pkgs:
+    md += ["", "| Package | Version |", "| :--- | :--- |"]
+    for k, v in sorted(key_pkgs.items(), key=lambda kv: kv[0].lower()):
+        md.append(f"| `{k}` | `{v}` |")
+if env_vars:
+    md += ["", "## 5. Relevant Runtime Environment Variables"]
+    for k, v in sorted(env_vars.items()):
+        md.append(f"- `{k}={v}`")
+md.append("")
+pathlib.Path(out_md).write_text("\n".join(md), encoding="utf-8")
+print(f"System info saved -> {out_md} (+ {out_json})")
+PY
+
 # Display configuration
 echo "=========================================="
 echo "HPCAgent-Bench Numba Evaluation Run"
@@ -356,6 +578,7 @@ if [ "${#fallback_l[@]}" -gt 0 ]; then
 fi
 echo "Failed:        ${#failed[@]}"
 echo "Database:      $CANON_DB"
+echo "System info:   $SYSINFO_MD (+ $SYSINFO_JSON)"
 
 if [ "${#failed[@]}" -gt 0 ]; then
     echo
@@ -368,7 +591,8 @@ else
     echo
     echo "All runs succeeded! ✓"
     echo
-    echo "Next: copy $CANON_DB to the triton machine and merge it with the triton database:"
+    echo "Next: copy $CANON_DB (and ${SYSINFO_MD} / ${SYSINFO_JSON} for the artifact appendix)"
+    echo "to the triton machine; run_full_eval.sh will automatically bundle sibling *_system_info files:"
     echo "  ./data.sh merge results/merged_${PRESET}_${DATATYPE}.db \\"
     echo "      results/triton_${PRESET}_${DATATYPE}.db \\"
     echo "      $CANON_DB"

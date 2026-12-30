@@ -32,6 +32,9 @@ import inspect
 import json
 import math
 import pathlib
+import platform
+import socket
+import sqlite3
 import statistics
 import sys
 import time
@@ -565,9 +568,8 @@ def _save_plot(rows: list[dict[str, Any]], out_pdf: pathlib.Path, preset: str, d
 
     span = hi_exp - lo_exp
     step = 1 if span <= 6 else (2 if span <= 12 else 3)
-    major_exps = list(range(lo_exp, hi_exp + 1, step))
-    if 0 not in major_exps:
-        major_exps = sorted(set(major_exps + [0]))
+    major_exps = sorted(set(range(0, hi_exp + 1, step)) | set(range(0, lo_exp - 1, -step)))
+    major_exps = [e for e in major_exps if lo_exp <= e <= hi_exp]
     minor_exps = [e for e in range(lo_exp, hi_exp + 1) if e not in major_exps]
 
     ax.set_yticks([2.0**e for e in major_exps])
@@ -647,6 +649,515 @@ def _save_plot(rows: list[dict[str, Any]], out_pdf: pathlib.Path, preset: str, d
     print(f"Plot saved -> {out_pdf} (+ .png)", flush=True)
 
 
+def _load_canon_column_sqlite(
+    db_path: pathlib.Path, column: str, preset_text: str | None = None
+) -> tuple[dict[str, float], dict[str, tuple[float, ...]]]:
+    """Read latest validated (median_ms, reps_ms) per kernel for `column` using stdlib sqlite3.
+
+    Works offline in `--plot-only` mode without importing `hpcagent_bench`. If `preset_text` is
+    provided and a kernel has a matching preset row, that row is preferred; otherwise (e.g.
+    `XL-if-possible` Numba DBs where some kernels fell back to `L`) the latest validated row
+    for that kernel is returned.
+    """
+    if not db_path.is_file():
+        return {}, {}
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(canon)")}
+        has_reps = "reps_ms" in cols
+        select_cols = 'kernel, preset, median_ms, ts_ms' + (', reps_ms' if has_reps else '')
+        rows = conn.execute(
+            f'SELECT {select_cols} FROM canon WHERE "column" = ? AND validated = 1',
+            (column,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    # Prefer exact preset match over fallback preset, then newest ts_ms
+    best: dict[str, tuple[int, int, float, tuple[float, ...]]] = {}
+    for raw in rows:
+        kname = str(raw[0])
+        row_preset = str(raw[1] or "")
+        med = raw[2]
+        ts = int(raw[3] or 0)
+        reps_raw = raw[4] if has_reps else None
+        if not isinstance(med, (int, float)) or not math.isfinite(med) or med <= 0:
+            continue
+        reps: tuple[float, ...] = ()
+        if isinstance(reps_raw, str) and reps_raw:
+            try:
+                parsed = json.loads(reps_raw)
+                reps = tuple(float(x) for x in parsed if isinstance(x, (int, float)) and math.isfinite(x) and x > 0)
+            except Exception:
+                reps = ()
+        prio = 1 if (preset_text is None or row_preset == preset_text) else 0
+        cur = best.get(kname)
+        if cur is None or (prio, ts) >= (cur[0], cur[1]):
+            best[kname] = (prio, ts, float(med), reps)
+
+    medians = {k: v[2] for k, v in best.items()}
+    reps_map = {k: v[3] for k, v in best.items() if v[3]}
+    return medians, reps_map
+
+
+def _ratio_rep_ci95(
+    base_reps: tuple[float, ...], own_reps: tuple[float, ...]
+) -> tuple[float, float] | None:
+    """95% bootstrap CI on median(base_reps) / median(own_reps) when both sides kept per-rep timings."""
+    if len(base_reps) < 2 and len(own_reps) < 2:
+        return None
+    b = np.asarray(base_reps, dtype=float)
+    o = np.asarray(own_reps, dtype=float)
+    if b.size == 0 or o.size == 0:
+        return None
+    rng = np.random.default_rng(0)
+    n_boot = 2000
+    b_med = np.median(b[rng.integers(0, b.size, size=(n_boot, b.size))], axis=1)
+    o_med = np.median(o[rng.integers(0, o.size, size=(n_boot, o.size))], axis=1)
+    ratios = b_med / o_med
+    lo, hi = np.percentile(ratios, [2.5, 97.5])
+    if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
+        return float(lo), float(hi)
+    return None
+
+
+def _save_combined_speedup_plot(
+    rows: list[dict[str, Any]],
+    numba_db_path: pathlib.Path,
+    out_pdf: pathlib.Path,
+    preset: str,
+    datatype: str,
+    *,
+    triton_db_path: pathlib.Path | None = None,
+    kernels_order: list[str] | None = None,
+) -> None:
+    """Render a unified speedup plot over the Numba CPU baseline (1x line) showing:
+      - Numba baseline (1x horizontal reference line)
+      - Triton performance (purple filled circle)
+      - GPU Library performance (blue filled square, off-the-shelf vendor/PyTorch libraries)
+      - Custom CUDA performance (teal filled triangle, custom CUDA C++ baselines)
+
+    Also writes `<stem>-kernels.csv` and `<stem>-summary.csv` beside `<out_pdf>` (+ `.png`).
+    """
+    numba_ms, numba_reps = _load_canon_column_sqlite(numba_db_path, "numba", preset)
+    if not numba_ms:
+        print(f"[combined-plot] No validated Numba rows in {numba_db_path}; skipping combined plot.", flush=True)
+        return
+
+    triton_db_ms: dict[str, float] = {}
+    triton_db_reps: dict[str, tuple[float, ...]] = {}
+    if triton_db_path is not None and triton_db_path.is_file():
+        triton_db_ms, triton_db_reps = _load_canon_column_sqlite(triton_db_path, "triton", preset)
+
+    row_by_kernel = {str(r["kernel"]): r for r in rows}
+    candidate_kernels = (
+        list(dict.fromkeys(kernels_order))
+        if kernels_order
+        else sorted(set(row_by_kernel.keys()) | set(triton_db_ms.keys()))
+    )
+    kernels = sorted(k for k in candidate_kernels if k in numba_ms)
+    if not kernels:
+        print("[combined-plot] No overlap between evaluated kernels and Numba DB; skipping.", flush=True)
+        return
+
+    triton_ratios: dict[str, float] = {}
+    triton_lo: dict[str, float] = {}
+    triton_hi: dict[str, float] = {}
+    lib_vendor_ratios: dict[str, float] = {}
+    lib_vendor_lo: dict[str, float] = {}
+    lib_vendor_hi: dict[str, float] = {}
+    lib_custom_ratios: dict[str, float] = {}
+    lib_custom_lo: dict[str, float] = {}
+    lib_custom_hi: dict[str, float] = {}
+    lib_all_ratios: dict[str, float] = {}
+
+    table_records: list[dict[str, Any]] = []
+
+    for k in kernels:
+        n_ms = numba_ms[k]
+        r = row_by_kernel.get(k, {})
+        t_ms = r.get("triton_median_ms")
+        if t_ms is None or not (isinstance(t_ms, (int, float)) and math.isfinite(t_ms) and t_ms > 0):
+            t_ms = triton_db_ms.get(k)
+        l_ms = r.get("lib_median_ms") if r.get("status") == "ok" else None
+        if l_ms is not None and not (isinstance(l_ms, (int, float)) and math.isfinite(l_ms) and l_ms > 0):
+            l_ms = None
+
+        t_spd = (n_ms / float(t_ms)) if t_ms is not None else None
+        l_spd = (n_ms / float(l_ms)) if l_ms is not None else None
+        is_custom = _is_custom_cuda(r) if r else False
+
+        if t_spd is not None:
+            triton_ratios[k] = t_spd
+            ci = _ratio_rep_ci95(numba_reps.get(k, ()), triton_db_reps.get(k, ()))
+            if ci is not None:
+                triton_lo[k], triton_hi[k] = ci
+
+        if l_spd is not None:
+            lib_all_ratios[k] = l_spd
+            l_reps = tuple(
+                float(x)
+                for x in (r.get("lib_native_samples_ms") or ())
+                if isinstance(x, (int, float)) and math.isfinite(x) and x > 0
+            )
+            ci = _ratio_rep_ci95(numba_reps.get(k, ()), l_reps)
+            if is_custom:
+                lib_custom_ratios[k] = l_spd
+                if ci is not None:
+                    lib_custom_lo[k], lib_custom_hi[k] = ci
+            else:
+                lib_vendor_ratios[k] = l_spd
+                if ci is not None:
+                    lib_vendor_lo[k], lib_vendor_hi[k] = ci
+
+        table_records.append(
+            {
+                "kernel": k,
+                "preset": preset,
+                "datatype": r.get("datatype") or datatype,
+                "numba_ms": n_ms,
+                "triton_ms": t_ms,
+                "lib_ms": l_ms,
+                "triton_vs_numba": t_spd,
+                "lib_vs_numba": l_spd,
+                "lib_over_triton": (float(l_ms) / float(t_ms)) if (l_ms is not None and t_ms is not None) else None,
+                "reference_kind": r.get("reference_kind", "") if l_ms is not None else "",
+                "library": r.get("library", "") if l_ms is not None else "",
+            }
+        )
+
+    if not triton_ratios and not lib_all_ratios:
+        print("[combined-plot] No Triton or Lib timings to plot over Numba; skipping.", flush=True)
+        return
+
+    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+    stem = out_pdf.with_suffix("")
+
+    # Write per-kernel and summary CSV tables beside the figure
+    kernels_csv = stem.with_name(f"{stem.name}-kernels.csv")
+    with kernels_csv.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(
+            f,
+            fieldnames=[
+                "kernel",
+                "preset",
+                "datatype",
+                "numba_ms",
+                "triton_ms",
+                "lib_ms",
+                "triton_vs_numba",
+                "lib_vs_numba",
+                "lib_over_triton",
+                "reference_kind",
+                "library",
+            ],
+        )
+        w.writeheader()
+        w.writerows(table_records)
+
+    summary_rows: list[dict[str, Any]] = []
+    for label, rmap in (
+        ("Triton", triton_ratios),
+        ("GPU Library", lib_vendor_ratios),
+        ("Custom CUDA", lib_custom_ratios),
+        ("GPU Reference (All)", lib_all_ratios),
+    ):
+        vals = list(rmap.values())
+        if not vals:
+            continue
+        gm, lo, hi = _geomean_ci95(vals)
+        wins = sum(1 for v in vals if v > 1.01)
+        losses = sum(1 for v in vals if v < 1.0 / 1.01)
+        summary_rows.append(
+            {
+                "series": label,
+                "baseline": "numba",
+                "n": len(vals),
+                "geomean": gm,
+                "geomean_low": lo,
+                "geomean_high": hi,
+                "median": float(np.median(vals)),
+                "wins": wins,
+                "losses": losses,
+            }
+        )
+    summary_csv = stem.with_name(f"{stem.name}-summary.csv")
+    with summary_csv.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(
+            f,
+            fieldnames=[
+                "series",
+                "baseline",
+                "n",
+                "geomean",
+                "geomean_low",
+                "geomean_high",
+                "median",
+                "wins",
+                "losses",
+            ],
+        )
+        w.writeheader()
+        w.writerows(summary_rows)
+
+    TRITON_COLOR = "#7b4173"  # Triton purple
+    VENDOR_COLOR = "#0072B2"  # Okabe-Ito blue (off-the-shelf GPU libraries)
+    CUSTOM_COLOR = "#009E73"  # Okabe-Ito bluish-green (custom CUDA C++ references)
+    NUMBA_COLOR = "#ff7f0e"  # Numba baseline orange (1x line)
+
+    # Preferred path: HPCAgent-Bench's own `per_kernel.figure_panels` renderer
+    try:
+        from matplotlib.lines import Line2D
+
+        from hpcagent_bench.stats import palette, style
+        from hpcagent_bench.stats.figures import per_kernel
+
+        style.apply()
+        triton_col = palette.framework_color("triton")
+        numba_col = palette.framework_color("numba")
+
+        series: list[per_kernel.Series] = []
+        legend: list[Line2D] = [
+            Line2D([], [], color=numba_col, linewidth=1.2, label="Numba Baseline (1x)"),
+        ]
+        if triton_ratios:
+            series.append(
+                per_kernel.Series(
+                    "Triton",
+                    per_kernel.kernel_cells(triton_ratios, kernels, low=triton_lo, high=triton_hi, fill=False),
+                    triton_col,
+                    "o",
+                    True,
+                )
+            )
+            legend.append(
+                Line2D(
+                    [],
+                    [],
+                    marker=palette.marker_style("o"),
+                    linestyle="none",
+                    color=triton_col,
+                    markersize=per_kernel.LEGEND_MARK_PT,
+                    markerfacecolor=triton_col,
+                    label=f"Triton (n={len(triton_ratios)})",
+                )
+            )
+        if lib_vendor_ratios:
+            series.append(
+                per_kernel.Series(
+                    "GPU Library",
+                    per_kernel.kernel_cells(
+                        lib_vendor_ratios, kernels, low=lib_vendor_lo, high=lib_vendor_hi, fill=False
+                    ),
+                    VENDOR_COLOR,
+                    "s",
+                    True,
+                )
+            )
+            legend.append(
+                Line2D(
+                    [],
+                    [],
+                    marker=palette.marker_style("s"),
+                    linestyle="none",
+                    color=VENDOR_COLOR,
+                    markersize=per_kernel.LEGEND_MARK_PT,
+                    markerfacecolor=VENDOR_COLOR,
+                    label=f"GPU Library (n={len(lib_vendor_ratios)})",
+                )
+            )
+        if lib_custom_ratios:
+            series.append(
+                per_kernel.Series(
+                    "Custom CUDA",
+                    per_kernel.kernel_cells(
+                        lib_custom_ratios, kernels, low=lib_custom_lo, high=lib_custom_hi, fill=False
+                    ),
+                    CUSTOM_COLOR,
+                    "^",
+                    True,
+                )
+            )
+            legend.append(
+                Line2D(
+                    [],
+                    [],
+                    marker=palette.marker_style("^"),
+                    linestyle="none",
+                    color=CUSTOM_COLOR,
+                    markersize=per_kernel.LEGEND_MARK_PT,
+                    markerfacecolor=CUSTOM_COLOR,
+                    label=f"Custom CUDA (n={len(lib_custom_ratios)})",
+                )
+            )
+
+        metrics = [per_kernel.speedup_series_metric(series, "Speedup over Numba", numba_col)]
+        fig = per_kernel.figure_panels(
+            metrics,
+            kernels,
+            per_kernel.Style.CI,
+            True,
+            "",
+            width_in=style.DOUBLE_COLUMN_WIDTH,
+            legend=legend,
+            span=0.35,
+            panel_height_in=1.6,
+        )
+        style.save(fig, stem, formats=("pdf", "png"), fixed=True, dpi=150.0)
+        print(f"Combined speedup plot saved -> {out_pdf} (+ .png, -kernels.csv, -summary.csv)", flush=True)
+        return
+    except Exception:
+        pass
+
+    # Standalone pure-matplotlib fallback (identical layout when pandas/hpcagent_bench.stats isn't installed)
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.lines import Line2D
+    except Exception as exc:
+        print(f"[combined-plot] Skipping plot (matplotlib unavailable: {exc})", flush=True)
+        return
+
+    INK = "#1c1c1e"
+    RULE = "#d6d6da"
+    MINOR_RULE = "#e8e8ea"
+
+    short_map = _kernel_short_names()
+    labels = [_wrap_kernel_label(short_map.get(k, k)) for k in kernels]
+
+    groups: list[tuple[str, dict[str, float], dict[str, float], dict[str, float], str, str, float]] = []
+    if triton_ratios:
+        groups.append((f"Triton (n={len(triton_ratios)})", triton_ratios, triton_lo, triton_hi, TRITON_COLOR, "o", -0.15))
+    if lib_vendor_ratios:
+        groups.append(
+            (f"GPU Library (n={len(lib_vendor_ratios)})", lib_vendor_ratios, lib_vendor_lo, lib_vendor_hi, VENDOR_COLOR, "s", 0.15)
+        )
+    if lib_custom_ratios:
+        groups.append(
+            (f"Custom CUDA (n={len(lib_custom_ratios)})", lib_custom_ratios, lib_custom_lo, lib_custom_hi, CUSTOM_COLOR, "^", 0.15)
+        )
+
+    n = len(kernels)
+    sep_x = n - 0.5 + 0.65
+    gm_xs = [sep_x + 0.65 + idx * 0.95 for idx in range(len(groups))]
+    gm_center = sum(gm_xs) / len(gm_xs)
+
+    all_y: list[float] = [1.0]
+    group_gms: list[tuple[float, float, float]] = []
+    for _, g_ratios, g_lo, g_hi, _, _, _ in groups:
+        g_vals = list(g_ratios.values())
+        gm, gm_lo, gm_hi = _geomean_ci95(g_vals)
+        group_gms.append((gm, gm_lo, gm_hi))
+        all_y.extend(g_vals + list(g_lo.values()) + list(g_hi.values()) + [gm, gm_lo, gm_hi])
+
+    fig, ax = plt.subplots(figsize=(max(7.2, 0.24 * n + 2.4), 3.0))
+    fig.patch.set_facecolor("white")
+    ax.set_facecolor("white")
+    for side in ("top", "right", "bottom", "left"):
+        ax.spines[side].set_color(RULE)
+        ax.spines[side].set_linewidth(0.8)
+
+    xs = np.arange(n, dtype=float)
+    x_of = {k: float(i) for i, k in enumerate(kernels)}
+    ax.set_yscale("log", base=2)
+
+    lo_exp = min(-1, math.floor(math.log2(min(all_y))) - 1)
+    hi_exp = max(2, math.ceil(math.log2(max(all_y))) + 1)
+    ax.set_ylim(2.0 ** (lo_exp - 0.35), 2.0 ** (hi_exp + 1.25))
+
+    span = hi_exp - lo_exp
+    step = 1 if span <= 6 else (2 if span <= 12 else 3)
+    major_exps = sorted(set(range(0, hi_exp + 1, step)) | set(range(0, lo_exp - 1, -step)))
+    major_exps = [e for e in major_exps if lo_exp <= e <= hi_exp]
+    minor_exps = [e for e in range(lo_exp, hi_exp + 1) if e not in major_exps]
+
+    ax.set_yticks([2.0**e for e in major_exps])
+    ax.set_yticklabels([_format_ratio_tick(2.0**e) for e in major_exps], fontsize=8.0, color=INK)
+    ax.set_yticks([2.0**e for e in minor_exps], minor=True)
+    ax.set_yticklabels([], minor=True)
+    ax.tick_params(axis="y", which="major", colors=INK, length=3.5, width=0.7)
+    ax.tick_params(axis="y", which="minor", colors=RULE, length=2.0, width=0.5)
+
+    ax.grid(axis="y", which="major", color=RULE, linewidth=0.7, zorder=0)
+    ax.grid(axis="y", which="minor", color=MINOR_RULE, linewidth=0.5, zorder=0)
+    ax.axhline(1.0, color=NUMBA_COLOR, linewidth=1.2, zorder=2)
+    ax.axvline(sep_x, color=RULE, linestyle=(0, (4, 4)), linewidth=0.9, zorder=1)
+
+    legend_handles: list[Line2D] = [
+        Line2D([], [], color=NUMBA_COLOR, linewidth=1.2, label="Numba Baseline (1x)"),
+    ]
+    for (g_label, g_ratios, g_lo, g_hi, g_color, g_marker, dx), gm_x, (gm, gm_lo, gm_hi) in zip(
+        groups, gm_xs, group_gms
+    ):
+        g_ks = [k for k in kernels if k in g_ratios]
+        g_xs = [x_of[k] + dx for k in g_ks]
+        g_ys = [g_ratios[k] for k in g_ks]
+        for x_pos, k in zip(g_xs, g_ks):
+            if k in g_lo and k in g_hi:
+                ax.plot([x_pos, x_pos], [g_lo[k], g_hi[k]], color=g_color, linewidth=1.0, alpha=0.75, zorder=3)
+        ax.scatter(g_xs, g_ys, s=26, color=g_color, marker=g_marker, zorder=4)
+
+        ax.plot([gm_x, gm_x], [gm_lo, gm_hi], color=g_color, linewidth=1.3, alpha=0.85, zorder=3)
+        ax.scatter([gm_x], [gm], s=28, color=g_color, marker=g_marker, zorder=5)
+        ax.text(
+            gm_x,
+            gm_hi * (2.0**0.3),
+            f"{gm:.1f}x" if gm >= 10 else f"{gm:.2f}x",
+            rotation=90,
+            ha="center",
+            va="bottom",
+            fontsize=7.4,
+            color=g_color,
+            zorder=5,
+        )
+        legend_handles.append(
+            Line2D(
+                [],
+                [],
+                marker=g_marker,
+                linestyle="none",
+                color=g_color,
+                markerfacecolor=g_color,
+                markersize=5.5,
+                label=g_label,
+            )
+        )
+
+    ax.set_xlim(-0.55, gm_xs[-1] + 0.65)
+    ax.set_xticks(list(xs) + [gm_center])
+    ax.set_xticklabels(labels + ["Geomean"], fontsize=7.6, color=INK)
+    for tick_lbl in ax.get_xticklabels()[:-1]:
+        tick_lbl.set_rotation(90)
+        tick_lbl.set_ha("center")
+        tick_lbl.set_va("top")
+    gm_lbl = ax.get_xticklabels()[-1]
+    gm_lbl.set_rotation(0)
+    gm_lbl.set_ha("center")
+    gm_lbl.set_va("top")
+    ax.tick_params(axis="x", length=3.5, width=0.7, colors=INK)
+
+    ax.set_ylabel("Speedup over Numba", fontsize=8.8, color=INK, labelpad=6)
+
+    fig.legend(
+        handles=legend_handles,
+        loc="lower center",
+        bbox_to_anchor=(0.54, 0.01),
+        ncol=len(legend_handles),
+        frameon=False,
+        fontsize=7.6,
+        handletextpad=0.3,
+        columnspacing=1.0,
+    )
+
+    fig.subplots_adjust(left=0.095, right=0.99, top=0.96, bottom=0.40)
+    fig.savefig(out_pdf, bbox_inches="tight")
+    fig.savefig(out_pdf.with_suffix(".png"), dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Combined speedup plot saved -> {out_pdf} (+ .png, -kernels.csv, -summary.csv)", flush=True)
+
+
 def _geomean(vals: list[float]) -> float | None:
     pos = [v for v in vals if v > 0 and math.isfinite(v)]
     if not pos:
@@ -656,7 +1167,7 @@ def _geomean(vals: list[float]) -> float | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--file", default="my_kernels.txt", help="Kernel list file (default: my_kernels.txt)")
+    parser.add_argument("--file", default=None, help="Kernel list file (default: my_kernels.txt in live mode)")
     parser.add_argument("--kernel", action="append", help="Run only specific kernel(s); overrides --file")
     parser.add_argument("-p", "--preset", default="XL", choices=["S", "M", "L", "XL"])
     parser.add_argument("-d", "--datatype", default="fp32-if-allowed")
@@ -668,6 +1179,24 @@ def main() -> int:
         help="Warmup reps discarded before timing (default: hpcagent_bench config measurement.warmup = 1)",
     )
     parser.add_argument("--triton-db", type=str, default=None, help="Existing Triton canon DB to compare against")
+    parser.add_argument(
+        "--numba-db",
+        type=str,
+        default=None,
+        help="Optional Numba canon DB; when provided, also renders a combined speedup plot (Numba 1x + Triton + Lib)",
+    )
+    parser.add_argument(
+        "--canon-db",
+        type=str,
+        default=None,
+        help="Output canon SQLite DB for library reference rows (default: <out-dir>/lib_<preset>_<datatype>.db)",
+    )
+    parser.add_argument(
+        "--combined-plot-out",
+        type=str,
+        default=None,
+        help="Output PDF path for combined Numba+Triton+Lib speedup plot (default: <out-dir>/plots/speedups_<preset>_<datatype>.pdf)",
+    )
     parser.add_argument(
         "--run-triton",
         action="store_true",
@@ -707,6 +1236,29 @@ def main() -> int:
         out_dir = pathlib.Path(args.out_dir) if args.out_dir != "results" else src.parent / "plots"
         out_pdf = out_dir / f"{src.stem}.pdf"
         _save_plot(rows_in, out_pdf, preset_s, dtype_s)
+        if args.numba_db:
+            comb_pdf = (
+                pathlib.Path(args.combined_plot_out)
+                if args.combined_plot_out
+                else out_dir / f"speedups_{preset_s}_{dtype_s}.pdf"
+            )
+            triton_p = pathlib.Path(args.triton_db) if args.triton_db else None
+            kf_list: list[str] | None = None
+            if args.file:
+                kf_cand = pathlib.Path(args.file)
+                if not kf_cand.is_file():
+                    kf_cand = _REPO_ROOT / "kernels_eval" / args.file
+                if kf_cand.is_file():
+                    kf_list = _read_kernel_file(kf_cand)
+            _save_combined_speedup_plot(
+                rows_in,
+                pathlib.Path(args.numba_db),
+                comb_pdf,
+                preset_s,
+                dtype_s,
+                triton_db_path=triton_p,
+                kernels_order=kf_list,
+            )
         return 0
 
     if not torch.cuda.is_available():
@@ -720,11 +1272,12 @@ def main() -> int:
     if args.kernel:
         kernels = list(args.kernel)
     else:
-        kf = pathlib.Path(args.file)
+        file_arg = args.file or "my_kernels.txt"
+        kf = pathlib.Path(file_arg)
         if not kf.is_file():
-            kf = _REPO_ROOT / "kernels_eval" / args.file
+            kf = _REPO_ROOT / "kernels_eval" / file_arg
         if not kf.is_file():
-            print(f"ERROR: Kernel file not found: {args.file}", file=sys.stderr)
+            print(f"ERROR: Kernel file not found: {file_arg}", file=sys.stderr)
             return 1
         kernels = _read_kernel_file(kf)
 
@@ -965,8 +1518,64 @@ def main() -> int:
     print(f"Saved CSV  -> {csv_path}")
     print(f"Saved JSON -> {json_path}", flush=True)
 
+    # Also persist validated/measured library results as a standard canon SQLite DB (`column="lib"`)
+    # so `./data.sh merge` can combine Numba + Triton + Lib into one unified results database.
+    lib_canon_db = (
+        pathlib.Path(args.canon_db)
+        if args.canon_db
+        else out_dir / f"lib_{args.preset}_{args.datatype}.db"
+    )
+    node_name = socket.gethostname()
+    cpu_desc = platform.processor() or platform.machine()
+    canon_rows: list[dict[str, Any]] = []
+    for r in results:
+        if r.get("status") == "no_lib_file":
+            continue
+        reps_list = r.get("lib_native_samples_ms") or []
+        canon_rows.append(
+            {
+                "run": "",
+                "column": "lib",
+                "kernel": str(r["kernel"]),
+                "preset": args.preset,
+                "datatype": str(r.get("datatype") or args.datatype),
+                "median_ms": r.get("lib_median_ms"),
+                "validated": 1 if r.get("lib_validated") is True else 0,
+                "build": "",
+                "impl": str(r.get("library") or "default"),
+                "status": "ok" if r.get("status") == "ok" else "error",
+                "failure": "" if r.get("status") == "ok" else str(r.get("status") or ""),
+                "error": str(r.get("error") or ""),
+                "node": node_name,
+                "cpu": cpu_desc,
+                "gpu": gpu_name,
+                "execution": "native",
+                "reps_ms": json.dumps(reps_list) if reps_list else "",
+            }
+        )
+    if canon_rows:
+        if lib_canon_db.exists():
+            lib_canon_db.unlink()
+        canon_db.record(lib_canon_db, canon_rows)
+        print(f"Saved DB   -> {lib_canon_db} ({len(canon_rows)} 'lib' canon row(s))", flush=True)
+
     if not args.no_plot:
         _save_plot(results, out_dir / "plots" / f"{stem}.pdf", args.preset, args.datatype)
+        if args.numba_db:
+            comb_pdf = (
+                pathlib.Path(args.combined_plot_out)
+                if args.combined_plot_out
+                else out_dir / "plots" / f"speedups_{args.preset}_{args.datatype}.pdf"
+            )
+            _save_combined_speedup_plot(
+                results,
+                pathlib.Path(args.numba_db),
+                comb_pdf,
+                args.preset,
+                args.datatype,
+                triton_db_path=triton_db_path if not args.run_triton else None,
+                kernels_order=kernels,
+            )
 
     return 1 if any_error else 0
 
