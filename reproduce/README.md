@@ -9,7 +9,7 @@ Reproduces all **Numba CPU baselines** (Euler) and **GPU evaluations** (student 
 1. Connect to Euler, check out the repository, and run the one-time setup script on a login node:
 
 ```bash
-git clone --branch dphpc-baselines-project-dev git@github.com:schreadr/HPCAgent-Bench.git
+git clone --branch dphpc-baselines-project-dev https://github.com/schreadr/HPCAgent-Bench.git
 cd HPCAgent-Bench
 ./reproduce/setup_euler.sh
 ```
@@ -29,7 +29,7 @@ sbatch reproduce/run_euler.sh
 1. Connect to the student cluster, check out the repository, and run the one-time setup script on a login node:
 
 ```bash
-git clone --branch dphpc-baselines-project-dev git@github.com:schreadr/HPCAgent-Bench.git
+git clone --branch dphpc-baselines-project-dev https://github.com/schreadr/HPCAgent-Bench.git
 cd HPCAgent-Bench
 ./reproduce/setup_student.sh
 ```
