@@ -121,16 +121,6 @@ def get_cuda_lib() -> ctypes.CDLL:
         getattr(lib, fn).argtypes = [c_vp, c_vp, c_i32, c_f64, c_i32, c_u64]
         getattr(lib, fn).restype = c_i32
 
-    for fn in ("ref_bellman_ford_f32", "ref_bellman_ford_f64"):
-        getattr(lib, fn).argtypes = [c_vp, c_vp, c_i32, c_u64]
-        getattr(lib, fn).restype = c_i32
-
-    lib.ref_bfs_i64.argtypes = [c_vp, c_vp, c_i32, c_u64]
-    lib.ref_bfs_i64.restype = c_i32
-
-    lib.ref_triangle_count_i64.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i64, c_u64]
-    lib.ref_triangle_count_i64.restype = c_i32
-
     lib.ref_sptrsv_prepare.argtypes = [
         c_vp,
         c_vp,
