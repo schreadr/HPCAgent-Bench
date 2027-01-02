@@ -9,16 +9,22 @@ Reproduces all **Numba CPU baselines** (Euler) and **GPU evaluations** (student 
 1. Connect to Euler, check out the repository, and run the one-time setup script on a login node:
 
 ```bash
-git clone --branch dphpc-baselines-project-dev https://github.com/schreadr/HPCAgent-Bench.git
+git clone --branch update-evaluation https://github.com/schreadr/HPCAgent-Bench.git
 cd HPCAgent-Bench
 ./reproduce/setup_euler.sh
 ```
 
 2. Submit the baseline evaluation (1-hour per-kernel timeout):
 
-```bash
-sbatch reproduce/run_euler.sh
-```
+  ```bash
+  sbatch reproduce/run_euler.sh
+  ```
+
+  To follow the log run 
+  ```bash
+  tail -f numba-baseline-<job_id>.out
+  ```
+
 
 3. Once complete, copy the generated archive `results/numba_baseline_XL_fp32-if-allowed.zip` into `results/` inside the repository on the student cluster when it says to do so in step 2.
 
@@ -29,7 +35,7 @@ sbatch reproduce/run_euler.sh
 1. Connect to the student cluster, check out the repository, and run the one-time setup script on a login node:
 
 ```bash
-git clone --branch dphpc-baselines-project-dev https://github.com/schreadr/HPCAgent-Bench.git
+git clone --branch update-evaluation https://github.com/schreadr/HPCAgent-Bench.git
 cd HPCAgent-Bench
 ./reproduce/setup_student.sh
 ```
@@ -41,7 +47,10 @@ cd HPCAgent-Bench
 sbatch reproduce/run_all.sh
 ```
 
-`reproduce/run_all.sh` automatically extracts the Euler archive and runs the complete GPU evaluation pipeline.
+`reproduce/run_all.sh` automatically extracts the Euler archive and runs the complete GPU evaluation pipeline. To follow the log run
+```bash
+tail -f hpcagent_full_eval_<job_id>.out
+```
 
 ---
 
@@ -53,7 +62,8 @@ sbatch reproduce/run_all.sh
 
 ### Student Cluster
 - `results/full_eval_XL_fp32-if-allowed_<TIMESTAMP>/` and matching `.zip` archive:
-  - `plots/speedups_XL_fp32-if-allowed.{pdf,png}` + `-kernels.csv` / `-summary.csv` — combined speedup figure & tables (**Numba 1× baseline**, **Triton**, **GPU Library**, **Custom CUDA**)
+  - `result_table.md` — markdown summary & per-kernel table (runtimes + 95% CIs, speedups vs. Numba/Lib, empirical & algorithmic roofline %, bottleneck, memory amplification)
+  - `plots/speedups_XL_fp32-if-allowed.{pdf,png}` + `-kernels.csv` / `-summary.csv` — combined speedup figure & tables (**Numba 1× baseline**, **Triton**, **GPU Library**)
   - `dbs/` — `triton_*.db`, `lib_*.db`, `numba_*.db`, and 3-way `merged_*.db`
   - `lib_compare/` — `lib_compare_XL_fp32-if-allowed.{csv,json}` and `plots/lib_compare_XL_fp32-if-allowed.{pdf,png}`
   - `roofline/` — Nsight Compute reports (`*.ncu-repz`, `*.csv`), `roofline_summary.csv`, `roofline_summary_subkernels.csv`, and roofline plots (`roofline_summary_*.{pdf,png}`)

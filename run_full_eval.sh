@@ -597,8 +597,31 @@ fi
 echo
 
 # ==============================================================================
-# Step 5: Write Manifest & Zip All Outputs and Logs (Always Runs)
+# Step 5: Generate Result Table, Write Manifest & Zip All Outputs (Always Runs)
 # ==============================================================================
+RESULT_TABLE_MD="${RUN_DIR}/result_table.md"
+RC_TABLE="SKIPPED"
+echo ">>> [Step 5/5] Generating paper results table -> $RESULT_TABLE_MD"
+TABLE_ARGS=(
+    --run-dir "$RUN_DIR"
+    --kernel-file "$KERNEL_FILE"
+    --out "$RESULT_TABLE_MD"
+)
+set +e
+if command -v uv >/dev/null 2>&1; then
+    uv run python "${REPO_ROOT}/scripts/generate_result_table.py" "${TABLE_ARGS[@]}" \
+        2>&1 | tee "${LOG_DIR}/05_result_table.log"
+    RC_TABLE="${PIPESTATUS[0]}"
+else
+    python3 "${REPO_ROOT}/scripts/generate_result_table.py" "${TABLE_ARGS[@]}" \
+        2>&1 | tee "${LOG_DIR}/05_result_table.log"
+    RC_TABLE="${PIPESTATUS[0]}"
+fi
+set -e
+if [[ "$RC_TABLE" -ne 0 ]]; then
+    echo "[WARN] Step 5 (generate_result_table.py) exited with status $RC_TABLE."
+fi
+
 MANIFEST_FILE="${RUN_DIR}/manifest.txt"
 {
     echo "HPCAgent-Bench Full Evaluation Manifest"
@@ -615,6 +638,7 @@ MANIFEST_FILE="${RUN_DIR}/manifest.txt"
         echo "Numba sysinfo:  ${RUN_DIR}/numba_system_info.md (+ .json)"
     fi
     echo "Speedup plot:   $COMBINED_PLOT_PDF"
+    echo "Result table:   $RESULT_TABLE_MD"
     echo ""
     echo "Step Exit Codes:"
     echo "  0. System info:    $RC_SYSINFO"
@@ -622,6 +646,7 @@ MANIFEST_FILE="${RUN_DIR}/manifest.txt"
     echo "  2. Lib compare:    $RC_LIB"
     echo "  3. Merge & plot:   $RC_MERGE"
     echo "  4. Roofline:       $RC_ROOFLINE"
+    echo "  5. Result table:   $RC_TABLE"
 } > "$MANIFEST_FILE"
 
 echo ">>> [Step 5/5] Creating zip archive -> $ZIP_OUT"
@@ -659,7 +684,8 @@ echo "  1. Triton eval:    $RC_TRITON"
 echo "  2. Lib compare:    $RC_LIB"
 echo "  3. Merge & plot:   $RC_MERGE -> $COMBINED_PLOT_PDF"
 echo "  4. Roofline:       $RC_ROOFLINE"
-echo "  5. Zip archive:    $RC_ZIP -> $ZIP_OUT"
+echo "  5. Result table:   $RC_TABLE -> $RESULT_TABLE_MD"
+echo "  6. Zip archive:    $RC_ZIP -> $ZIP_OUT"
 if [[ -f "$ZIP_OUT" ]]; then
     echo "  Archive size:      $(du -h "$ZIP_OUT" | cut -f1)"
 fi

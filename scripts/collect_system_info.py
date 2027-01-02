@@ -200,6 +200,27 @@ def _collect_gpu() -> dict[str, Any]:
                 "--format=csv,noheader",
             ]
         )
+        if not raw:
+            # Fallback to core universally-supported fields if driver rejects an extended query column
+            fields = [
+                "index",
+                "name",
+                "uuid",
+                "driver_version",
+                "vbios_version",
+                "compute_cap",
+                "memory.total",
+                "power.limit",
+                "clocks.max.sm",
+                "clocks.max.mem",
+            ]
+            raw = _run(
+                [
+                    "nvidia-smi",
+                    f"--query-gpu={','.join(fields)}",
+                    "--format=csv,noheader",
+                ]
+            )
         if raw:
             gpus = []
             for line in raw.splitlines():
