@@ -113,10 +113,6 @@ def get_cuda_lib() -> ctypes.CDLL:
     lib.ref_seissol_lt_destroy.argtypes = [c_vp]
     lib.ref_seissol_lt_destroy.restype = None
 
-    for fn in ("ref_smith_waterman_i32", "ref_needleman_wunsch_i32"):
-        getattr(lib, fn).argtypes = [c_vp, c_vp, c_vp, c_i32, c_i32, c_i32, c_i32, c_u64]
-        getattr(lib, fn).restype = c_i32
-
     for fn in ("ref_pagerank_f32", "ref_pagerank_f64"):
         getattr(lib, fn).argtypes = [c_vp, c_vp, c_i32, c_f64, c_i32, c_u64]
         getattr(lib, fn).restype = c_i32
