@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import torch
 
+from lib_references.graph_helpers import MissingLibraryError
+
 LIB_META = {
     "library": "NVIDIA cuVS",
     "api": "cuvs.cluster.kmeans.fit (init_method='Array', max_iter=niter, tol=1e-30)",
@@ -22,7 +24,12 @@ LIB_META = {
 
 
 def kmeans(X: torch.Tensor, centroids: torch.Tensor, niter: int, nclusters: int) -> None:
-    from cuvs.cluster import kmeans as cuvs_kmeans
+    try:
+        from cuvs.cluster import kmeans as cuvs_kmeans
+    except ImportError as exc:
+        raise MissingLibraryError(
+            "NVIDIA cuVS (`cuvs-cu13`) is not installed in the active Python environment."
+        ) from exc
 
     params = cuvs_kmeans.KMeansParams(
         n_clusters=int(nclusters), init_method="Array", max_iter=int(niter), tol=1e-30, n_init=1

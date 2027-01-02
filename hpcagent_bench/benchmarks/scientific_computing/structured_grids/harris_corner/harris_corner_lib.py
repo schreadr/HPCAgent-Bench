@@ -13,9 +13,13 @@ from __future__ import annotations
 
 import ctypes
 import os
+import pathlib
+import shutil
 
 import torch
 import torch.nn.functional as F
+
+from lib_references.graph_helpers import MissingLibraryError
 
 LIB_META = {
     "library": "NVIDIA NPP",
@@ -56,13 +60,66 @@ _LIBS: dict[str, ctypes.CDLL] = {}
 _BORDER_REPLICATE = 2
 
 
-def _npp() -> dict[str, ctypes.CDLL]:
-    if not _LIBS:
+def _npp_candidate_dirs() -> list[pathlib.Path]:
+    dirs: list[pathlib.Path] = []
+    try:
         import nvidia
 
-        libdir = os.path.join(list(nvidia.__path__)[0], "cu13", "lib")
-        for name in ("nppc", "nppial", "nppif"):
-            _LIBS[name] = ctypes.CDLL(os.path.join(libdir, f"lib{name}.so.13"), mode=ctypes.RTLD_GLOBAL)
+        for root in nvidia.__path__:
+            dirs.append(pathlib.Path(root) / "cu13" / "lib")
+            dirs.append(pathlib.Path(root) / "npp" / "lib")
+    except Exception:
+        pass
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        cuda_root = pathlib.Path(nvcc).resolve().parent.parent
+        dirs.append(cuda_root / "lib64")
+        dirs.append(cuda_root / "lib")
+    for env_var in ("CUDA_HOME", "CUDA_PATH", "CUDA_ROOT"):
+        val = os.environ.get(env_var)
+        if val:
+            dirs.append(pathlib.Path(val) / "lib64")
+            dirs.append(pathlib.Path(val) / "lib")
+    dirs.extend(
+        [
+            pathlib.Path("/cluster/data/cuda/x86_64/13.4.1/lib64"),
+            pathlib.Path("/usr/local/cuda/lib64"),
+        ]
+    )
+    seen: set[pathlib.Path] = set()
+    unique: list[pathlib.Path] = []
+    for d in dirs:
+        if d not in seen and d.is_dir():
+            seen.add(d)
+            unique.append(d)
+    return unique
+
+
+def _npp() -> dict[str, ctypes.CDLL]:
+    if not _LIBS:
+        names = ("nppc", "nppial", "nppif")
+        loaded: dict[str, ctypes.CDLL] = {}
+        last_err: OSError | None = None
+        for d in _npp_candidate_dirs():
+            if all((d / f"lib{n}.so.13").is_file() for n in names):
+                try:
+                    for n in names:
+                        loaded[n] = ctypes.CDLL(str(d / f"lib{n}.so.13"), mode=ctypes.RTLD_GLOBAL)
+                    _LIBS.update(loaded)
+                    return _LIBS
+                except OSError as exc:
+                    last_err = exc
+                    loaded.clear()
+        try:
+            for n in names:
+                loaded[n] = ctypes.CDLL(f"lib{n}.so.13", mode=ctypes.RTLD_GLOBAL)
+            _LIBS.update(loaded)
+            return _LIBS
+        except OSError as exc:
+            last_err = exc
+        raise MissingLibraryError(
+            f"NVIDIA NPP shared libraries (libnppc/libnppial/libnppif.so.13) not found in venv or CUDA toolkit ({last_err})"
+        ) from last_err
     return _LIBS
 
 

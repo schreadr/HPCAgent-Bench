@@ -1550,7 +1550,7 @@ def main() -> int:
     cpu_desc = platform.processor() or platform.machine()
     canon_rows: list[dict[str, Any]] = []
     for r in results:
-        if r.get("status") == "no_lib_file":
+        if r.get("status") in ("no_lib_file", "missing_lib"):
             continue
         reps_list = r.get("lib_native_samples_ms") or []
         canon_rows.append(
@@ -1564,7 +1564,7 @@ def main() -> int:
                 "validated": 1 if r.get("lib_validated") is True else 0,
                 "build": "",
                 "impl": str(r.get("library") or "default"),
-                "status": "ok" if r.get("status") == "ok" else "error",
+                "status": "ok" if r.get("status") == "ok" else "crash",
                 "failure": "" if r.get("status") == "ok" else str(r.get("status") or ""),
                 "error": str(r.get("error") or ""),
                 "node": node_name,
