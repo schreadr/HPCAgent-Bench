@@ -22,7 +22,7 @@ comet_int4_gemm                   | _comet_kernel
 distribution_search               | _scan_kernel, _solve_kernel, _select_kernel, _fill_kernel
 gaussian                          |
 householder_qr                    |
-ls3df_kleinman_bylander_nonlocal  | _gemm, _gemm, _gemm
+ls3df_kleinman_bylander_nonlocal  |
 mixed_precision_ir                |
 qe_newdxx_g                       |
 portfolio_optimization            | _risk_kernel, _finish_kernel
